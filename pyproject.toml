@@ -38,7 +38,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-torax = ["torax>=1.4.3"]
+torax = ["torax>=2.0.0,<3"]
 
 [project.scripts]
 setup-radas = "popsim.cfspopcon_jax.setup_radas:run_radas"
