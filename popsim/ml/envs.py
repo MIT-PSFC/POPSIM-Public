@@ -62,7 +62,8 @@ def call_module_eval_env(env: "ModuleEvalEnv", env_input: ModuleEvalEnvInput, ma
         if env.stepper == StepperType.SIMPLE_EULER:
             sol = _simple_euler_simulate(env.module, sim_input, record_state=True)
         else:
-            # The state of a discrete module can hold what cannot be stacked over time, so it is not recorded.
+            # record_state=true partitions the state
+            # External simulators may not have a state that can be partitioned, so we turn it off here
             sol = _discrete_simulate(env.module, sim_input, record_state=False)
         # Wrap in a diffrax.Solution for consistency with other steppers.
         sol = diffrax.Solution(
