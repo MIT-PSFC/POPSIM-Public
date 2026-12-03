@@ -327,6 +327,8 @@ def _discrete_simulate(module: TimeDepModule, sim_input: SimInput, record_state:
     Nothing is integrated in time and the state is never partitioned,
     so the state can be any PyTree, such as the state of an external simulator that steps itself.
     The module is called once per time of sim_input, each call advancing the state to the next time.
+    That includes the times a dataloader forward-filled at the end of a short segment:
+    the module steps there too, and a time-integral loss weighs those steps by their epsilon width.
     """
 
     def _step(carry, t):
