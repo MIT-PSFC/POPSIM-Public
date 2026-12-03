@@ -5,8 +5,10 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from popsim.ml import envs
 from popsim.ml._types import TrainingMetadata
 from popsim.ml.dataloading import (
+    DEFAULT_HISTORY_DIM,
     DEFAULT_SAMPLE_DIM,
     XarrayPreppedDataset,
     make_dataloaders,
@@ -14,6 +16,8 @@ from popsim.ml.dataloading import (
     make_time_dep_dataloader,
     make_time_indep_dataloader,
 )
+from popsim.modules.delay import DelayBuffer
+from popsim.simulate import StepperType
 from popsim.tests.fixtures import cmod_test_dataset, reduced_cmod_test_dataset
 
 
@@ -1094,3 +1098,196 @@ def test_fill_last_keeps_set_under_one_batch_whole():
     dl = _sample_id_dataloader(n_samples=3, batch_size=4, fill_last=True)
     (batch,) = list(dl)
     assert sorted(batch.ds["sample_id"].values.tolist()) == [0.0, 1.0, 2.0]
+
+
+HISTORY_SHOT_LENGTHS = {3001: 26, 1001: 15, 2001: 21}
+HISTORY_RHO_OFFSETS = np.array([0.0, 0.25, 0.5])
+
+
+def _history_dataset() -> xr.Dataset:
+    """Three shots of unequal length whose values name their shot and time step: x = 1000 * shot + step, prof = x + a rho offset.
+
+    Shot 3001 has two leading NaN steps and a NaN gap at steps 9 and 10 in every variable,
+    and shot 2001 has one NaN at step 6 of the middle rho point of prof alone.
+    x_channel is x on one more dimension of size 1, which the loader squeezes out of its samples.
+    """
+    num_times = max(HISTORY_SHOT_LENGTHS.values())
+    shots = list(HISTORY_SHOT_LENGTHS)
+    x = np.full((len(shots), num_times), np.nan)
+    time = np.full((len(shots), num_times), np.nan)
+    for shot_idx, shot in enumerate(shots):
+        length = HISTORY_SHOT_LENGTHS[shot]
+        x[shot_idx, :length] = 1000 * shot + np.arange(length)
+        time[shot_idx, :length] = np.arange(length) * 0.001
+    x[0, [0, 1, 9, 10]] = np.nan
+    prof = x[:, :, None] + HISTORY_RHO_OFFSETS[None, None, :]
+    prof[2, 6, 1] = np.nan
+    return xr.Dataset(
+        {
+            "x": (("shot", "time_idx"), x),
+            "prof": (("shot", "time_idx", "rho"), prof),
+            "x_channel": (("shot", "time_idx", "channel"), x[:, :, None]),
+        },
+        coords={"shot": shots, "time": (("shot", "time_idx"), time), "rho": [0.0, 0.5, 1.0]},
+    )
+
+
+def _reference_history(series: np.ndarray, start: int, history_length: int) -> tuple[np.ndarray, int]:
+    """History of a sample that starts at a step of a 1D series, step by step, and how many of its values were backfilled.
+
+    A step before the first step of the series is that first step, and a NaN step takes the next later step that is not NaN.
+    """
+    history = []
+    num_backfilled = 0
+    for steps_back in range(history_length, 0, -1):
+        step = max(start - steps_back, 0)
+        if np.isnan(series[step]):
+            num_backfilled += 1
+        while np.isnan(series[step]):
+            step += 1
+        history.append(series[step])
+    return np.array(history), num_backfilled
+
+
+@pytest.mark.parametrize("segment_length, segment_overlap", [(4, 2), (4, 1), (4, 0), (5, 3), (None, 0)])
+@pytest.mark.parametrize("history_length", [3, 7])
+@pytest.mark.parametrize("nan_handling", ["drop_segment", "drop_slice_any"])
+def test_time_dep_dl_history_matches_raw_series(segment_length, segment_overlap, history_length, nan_handling):
+    """Every sample carries the steps of its shot before its first step, clamped at the shot start and backfilled over NaNs.
+
+    The steps are those of the loader: the leading NaN steps of a shot are no steps,
+    and neither is any step with a NaN under drop_slice_any.
+    """
+    ds = _history_dataset()
+    dl = make_time_dep_dataloader(
+        ds,
+        time_coord="time",
+        episode_coord="shot",
+        state_init_vars=["x"],
+        input_vars=["x"],
+        target_vars=["prof"],
+        extra_vars=["x_channel"],
+        segment_length=segment_length,
+        segment_overlap=segment_overlap,
+        shuffle=False,
+        nan_handling=nan_handling,
+        history_vars=["x", "prof", "x_channel"],
+        history_length=history_length,
+    )
+    sample_ds = dl.ds
+    num_samples = sample_ds.sizes[DEFAULT_SAMPLE_DIM]
+    assert sample_ds["x_history"].dims == (DEFAULT_SAMPLE_DIM, DEFAULT_HISTORY_DIM)
+    assert sample_ds["prof_history"].dims == (DEFAULT_SAMPLE_DIM, DEFAULT_HISTORY_DIM, "rho")
+    assert sample_ds.sizes[DEFAULT_HISTORY_DIM] == history_length
+    # The size 1 dimension is squeezed out of the history as it is out of the samples
+    assert sample_ds["x_channel"].dims == sample_ds["x"].dims
+    np.testing.assert_array_equal(sample_ds["x_channel_history"].values, sample_ds["x_history"].values)
+
+    num_backfilled_total = 0
+    num_mid_shot_samples = 0
+    for sample_idx in range(num_samples):
+        shot = int(sample_ds["shot"].values[sample_idx])
+        series_x = ds["x"].sel(shot=shot).values
+        series_prof = ds["prof"].sel(shot=shot).values
+        is_step = np.cumsum(np.isfinite(series_x)) > 0
+        if nan_handling == "drop_slice_any":
+            is_step = np.isfinite(series_x) & np.isfinite(series_prof).all(axis=1)
+        series_x = series_x[is_step]
+        series_prof = series_prof[is_step]
+        # The values name their step, so the first value of the sample finds the step it starts at
+        first_x = sample_ds["x"].values[sample_idx].flat[0]
+        (steps_of_first_x,) = np.nonzero(series_x == first_x)
+        start = int(steps_of_first_x[0])
+
+        history_x_expected, num_backfilled_x = _reference_history(series_x, start, history_length)
+        np.testing.assert_array_equal(sample_ds["x_history"].values[sample_idx], history_x_expected)
+        num_backfilled_total += num_backfilled_x
+        for rho_idx in range(HISTORY_RHO_OFFSETS.size):
+            history_prof_expected, num_backfilled_prof = _reference_history(series_prof[:, rho_idx], start, history_length)
+            np.testing.assert_array_equal(sample_ds["prof_history"].values[sample_idx, :, rho_idx], history_prof_expected)
+            num_backfilled_total += num_backfilled_prof
+        num_mid_shot_samples += int(start >= history_length)
+
+    if segment_length is None:
+        # A whole shot is one sample, so its history is the first step of the shot repeated
+        first_steps_repeated = np.repeat(sample_ds["x"].values[:, :1], history_length, axis=1)
+        np.testing.assert_array_equal(sample_ds["x_history"].values, first_steps_repeated)
+    else:
+        # The segmented cases reach past the shot start, and where NaN steps are kept past the NaN gap and the single NaN point
+        assert num_mid_shot_samples > 0
+        assert (num_backfilled_total > 0) == (nan_handling == "drop_segment")
+
+    # The histories reach the state initialization whole, beside the first step of the state_init_vars
+    assert dl.metadata.time_dep_metadata.state_init_vars == ["x"]
+    assert dl.metadata.time_dep_metadata.history_vars == ["x_history", "prof_history", "x_channel_history"]
+    batch = next(iter(dl))
+    env_input, _ = batch.get_inputs_and_targets()
+    assert env_input.initial_state["x"].shape == (num_samples,)
+    np.testing.assert_array_equal(env_input.initial_state["x_history"], sample_ds["x_history"].values)
+    np.testing.assert_array_equal(env_input.initial_state["prof_history"], sample_ds["prof_history"].values)
+
+
+class _DelayEvalEnv(envs.ModuleEvalEnv):
+    """Env over a DelayBuffer whose buffer starts as the history of its input"""
+
+    module: DelayBuffer
+
+    @staticmethod
+    def create_state(observations, inputs):
+        return DelayBuffer.State(buffer=observations["inp_history"])
+
+    @staticmethod
+    def create_inputs(inputs):
+        return DelayBuffer.Inputs(inp=inputs["inp"])
+
+
+def test_time_dep_dl_history_prefills_delay_buffer_with_steps_before_segment():
+    """A delay buffer started from the history replays the steps of the shot before the segment, then the segment itself.
+
+    A buffer seeded with the first step of the segment alone would return that step delay_length times.
+    """
+    delay_length = 5
+    segment_length = 8
+    segment_stride = 5
+    shot_lengths = {7: 23, 3: 18}
+    num_times = max(shot_lengths.values())
+    shots = list(shot_lengths)
+    inp = np.full((len(shots), num_times), np.nan)
+    time = np.full((len(shots), num_times), np.nan)
+    rng = np.random.default_rng(0)
+    for shot_idx, shot in enumerate(shots):
+        length = shot_lengths[shot]
+        inp[shot_idx, :length] = rng.normal(size=length)
+        time[shot_idx, :length] = np.arange(length) * 0.001
+    ds = xr.Dataset({"inp": (("shot", "time_idx"), inp)}, coords={"shot": shots, "time": (("shot", "time_idx"), time)})
+
+    (dl,) = make_dataloaders(
+        datasets=[ds],
+        time_coord="time",
+        episode_coord="shot",
+        input_vars=["inp"],
+        target_vars=["inp"],
+        state_init_vars=[],
+        segment_length=segment_length,
+        segment_overlap=segment_length - segment_stride,
+        shuffle=False,
+        history_vars=["inp"],
+        history_length=delay_length,
+    )
+    env = _DelayEvalEnv(module=DelayBuffer(), stepper=StepperType.SIMPLE_EULER)
+    batch = next(iter(dl))
+    env_input, _ = batch.get_inputs_and_targets()
+    sol = jax.vmap(env)(env_input)
+    delayed = np.asarray(sol.ys["output"].delayed)
+
+    sample_shots = dl.ds["shot"].values
+    sample_segment_idxs = dl.ds["input_batch"].values
+    num_mid_shot_samples = 0
+    for sample_idx in range(delayed.shape[0]):
+        shot_idx = shots.index(int(sample_shots[sample_idx]))
+        start = int(sample_segment_idxs[sample_idx]) * segment_stride
+        # The buffer empties over delay_length steps, then the first step of the segment comes out
+        steps_replayed = np.maximum(np.arange(start - delay_length, start + 1), 0)
+        np.testing.assert_allclose(delayed[sample_idx, : delay_length + 1], inp[shot_idx, steps_replayed])
+        num_mid_shot_samples += int(start >= delay_length)
+    assert num_mid_shot_samples >= 4

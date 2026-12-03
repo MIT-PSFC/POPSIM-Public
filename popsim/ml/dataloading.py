@@ -16,6 +16,10 @@ from popsim.ml.preprocess_utils import expand_time_dim, shift_time_to_not_nan, t
 from popsim.ml.utils import pad_time_with_epsilon_xr
 
 DEFAULT_SAMPLE_DIM = "sample"
+DEFAULT_HISTORY_DIM = "history"
+HISTORY_VAR_SUFFIX = "_history"
+# Level of the sample index that xbatcher numbers the segments of an episode with, in time order
+SEGMENT_INDEX_LEVEL = "input_batch"
 PRNG_KEY_VAR = "prng_key"
 
 
@@ -116,6 +120,11 @@ class XarrayPreppedDataset:
                 state_init = _load_with_retry(ds[state_init_vars].isel({training_metadata.time_dep_metadata.time_dim: 0}))
             else:
                 state_init = ds[[]]
+            # The history variables have no time dim, the initial state gets them whole
+            history_var_names = training_metadata.time_dep_metadata.history_vars
+            if history_var_names:
+                ds_history = _load_with_retry(ds[history_var_names])
+                state_init = state_init.assign(ds_history.data_vars)
 
             if training_metadata.convert_xr_to_jnp:
                 state_init = ds_to_dict_jnp(state_init)
@@ -379,6 +388,101 @@ def _drop_nan_and_repad(ds_orig, time_var_dim, how, subset):
         return ds_cleaned
 
 
+def _backfilled_along_axis(values: np.ndarray, axis: int) -> np.ndarray:
+    """Values with every NaN replaced by the next value further along an axis that is not NaN, a NaN without one is kept"""
+    is_nan = np.isnan(values)
+    if not is_nan.any():
+        return values
+    axis_length = values.shape[axis]
+    positions_shape = [1] * values.ndim
+    positions_shape[axis] = axis_length
+    positions = np.arange(axis_length).reshape(positions_shape)
+    valid_positions = np.where(is_nan, axis_length - 1, positions)
+    valid_positions_reversed = np.flip(valid_positions, axis=axis)
+    next_valid_positions_reversed = np.minimum.accumulate(valid_positions_reversed, axis=axis)
+    next_valid_positions = np.flip(next_valid_positions_reversed, axis=axis)
+    return np.take_along_axis(values, next_valid_positions, axis=axis)
+
+
+def _checked_history_vars(ds: xr.Dataset, history_vars: list[str] | None, history_length: int, training_vars: set[str]) -> list[str]:
+    """History variables of a time-dependent dataloader as a list without repeats, empty for None, after checking them against the dataset"""
+    if not history_vars:
+        return []
+    if history_length < 1:
+        raise ValueError(f"history_length must be at least 1 with history_vars. Got {history_length}.")
+    history_vars_untrained = sorted(set(history_vars) - training_vars)
+    if history_vars_untrained:
+        raise ValueError(f"history_vars must be among the input, target, state_init, and extra vars. Got {history_vars_untrained}.")
+    history_names_taken = sorted({f"{history_var}{HISTORY_VAR_SUFFIX}" for history_var in history_vars} & set(ds.variables))
+    if history_names_taken or DEFAULT_HISTORY_DIM in ds.dims:
+        raise ValueError(f"The dataset already holds the history variables {history_names_taken} or the dimension {DEFAULT_HISTORY_DIM}.")
+    history_vars_unique = dict.fromkeys(history_vars)
+    return list(history_vars_unique)
+
+
+def _sample_history(
+    ds_episodes: xr.Dataset,
+    sample_ds: xr.Dataset,
+    history_vars: list[str],
+    history_length: int,
+    episode_dim: str,
+    time_dim: str,
+    segment_stride: int,
+    squeezed_dims: list[str],
+) -> xr.Dataset:
+    """Attach to every sample the past of its episode: the history_length time steps before the first step of the sample.
+    TODO(ZanderKeith): Make a notebook on why this is necessary for time-dependent module training
+
+    Each history variable "<var>_history" has dims (sample, history, *other dims of var), most recent step last.
+    Sample k of an episode starts at time position k * segment_stride of ds_episodes, so the positions are exact.
+    Before the first time step of the episode the history repeats that first step.
+    A NaN in the history takes the next later value that is not NaN, at the latest the first step of the sample.
+
+    Args:
+        ds_episodes (xr.Dataset): The episodes the samples were segmented from, on (episode_dim, time_dim, ...).
+        sample_ds (xr.Dataset): The samples, with the episode and the segment index as levels of the sample index.
+        history_vars (list[str]): Names of the variables to attach the history of.
+        history_length (int): Number of time steps in the history.
+        episode_dim (str): Name of the episode dimension of ds_episodes.
+        time_dim (str): Name of the time dimension of ds_episodes.
+        segment_stride (int): Number of time steps between the starts of two consecutive segments of an episode.
+        squeezed_dims (list[str]): Dimensions of size 1 that were squeezed out of sample_ds.
+
+    Returns:
+        xr.Dataset: sample_ds with the history variables added.
+    """
+    if not history_vars:
+        return sample_ds
+    history_vars_without_time = [v for v in history_vars if not {episode_dim, time_dim} <= set(ds_episodes[v].dims)]
+    if history_vars_without_time:
+        raise ValueError(f"history_vars must vary over the episodes and over time. Got {history_vars_without_time}.")
+
+    episode_index = ds_episodes.get_index(episode_dim)
+    sample_episode_labels = sample_ds[episode_dim].values
+    sample_episode_positions = episode_index.get_indexer(sample_episode_labels)
+    sample_segment_idxs = sample_ds[SEGMENT_INDEX_LEVEL].values
+    sample_start_positions = sample_segment_idxs * segment_stride
+
+    # One more step than the history, the first step of the sample, which holds no NaN and so ends every backfill
+    window_offsets = np.arange(-history_length, 1)
+    window_positions = sample_start_positions[:, None] + window_offsets[None, :]
+    window_positions = np.maximum(window_positions, 0)
+
+    history_variables = {}
+    for history_var in history_vars:
+        da_episodes = ds_episodes[history_var].transpose(episode_dim, time_dim, ...)
+        episode_values = da_episodes.values
+        window_values = episode_values[sample_episode_positions[:, None], window_positions]
+        window_values = _backfilled_along_axis(window_values, axis=1)
+        history_values = window_values[:, :-1]
+        other_dims = da_episodes.dims[2:]
+        da_history = xr.DataArray(history_values, dims=(DEFAULT_SAMPLE_DIM, DEFAULT_HISTORY_DIM, *other_dims))
+        other_dims_squeezed = [dim for dim in other_dims if dim in squeezed_dims]
+        da_history = da_history.squeeze(other_dims_squeezed)
+        history_variables[f"{history_var}{HISTORY_VAR_SUFFIX}"] = (da_history.dims, da_history.values)
+    return sample_ds.assign(history_variables)
+
+
 def make_standard_dataloaders(
     ds: xr.Dataset,
     time_coord: str,
@@ -394,6 +498,8 @@ def make_standard_dataloaders(
     segment_length: int | None = None,
     segment_overlap: int | None = 0,
     nan_handling: str = "drop_slice_all",
+    history_vars: list[str] | None = None,
+    history_length: int = 0,
 ) -> typing.Sequence[DataLoader]:
     """Create standard training, validation, and test DataLoaders from a single dataset by splitting along the episode dimension.
 
@@ -412,6 +518,8 @@ def make_standard_dataloaders(
         segment_length (int, optional): Number of time steps used in each training segment. If None, then treat the full episode as a segment.
         segment_overlap (int, optional): Number of time steps that each segment overlaps with the previous segment. Defaults to 0.
         nan_handling (str, optional): Passed to make_time_dep_dataloader, see that function for details. Defaults to "drop_slice_all".
+        history_vars (list[str], optional): Passed to make_time_dep_dataloader, see that function for details. Defaults to None.
+        history_length (int, optional): Passed to make_time_dep_dataloader, see that function for details. Defaults to 0.
     Returns:
         typing.Sequence[DataLoader]: List of DataLoaders for training, validation, and testing.
     """
@@ -433,6 +541,8 @@ def make_standard_dataloaders(
         segment_overlap=segment_overlap,
         shuffle=[True if i == 0 else False for i in range(len(datasets))],
         nan_handling=nan_handling,
+        history_vars=history_vars,
+        history_length=history_length,
     )
 
 
@@ -473,6 +583,8 @@ def make_dataloaders(
     drop_last: bool | typing.Sequence[bool] = False,
     pad_last: bool | typing.Sequence[bool] = False,
     fill_last: bool | typing.Sequence[bool] = False,
+    history_vars: list[str] | None = None,
+    history_length: int = 0,
 ) -> typing.Sequence[DataLoader]:
     """Create DataLoaders from a list of datasets. Each dataset is processed independently to create a DataLoader.
 
@@ -498,6 +610,8 @@ def make_dataloaders(
         drop_last (bool, typing.Sequence[bool], optional): Whether to drop the final partial batch so all batches have the same shape. Defaults to False.
         pad_last (bool, typing.Sequence[bool], optional): Whether to pad the final partial batch by repeating the last sample so all batches have the same shape. Consumers must trim the padded duplicates before aggregating. Defaults to False.
         fill_last (bool, typing.Sequence[bool], optional): Whether to fill the final partial batch with samples drawn at random from the rest of the epoch, so every batch is full and every sample counts. Meant for training. Defaults to False.
+        history_vars (list[str], optional): Passed to make_time_dep_dataloader for every dataset, see that function for details. Defaults to None.
+        history_length (int, optional): Passed to make_time_dep_dataloader for every dataset, see that function for details. Defaults to 0.
 
     Returns:
         list[DataLoader]: List of DataLoaders created from the input datasets.
@@ -506,6 +620,8 @@ def make_dataloaders(
         raise ValueError(
             "segment_length and segment_overlap are only valid for making time-dependent dataloaders, when state_init_vars are provided"
         )
+    if state_init_vars is None and history_vars:
+        raise ValueError("history_vars are only valid for making time-dependent dataloaders, when state_init_vars are provided")
 
     n_datasets = len(datasets)
     batch_size = _broadcast_per_dataset("batch_size", batch_size, n_datasets, (int,), none_default=[None] * n_datasets)
@@ -561,6 +677,8 @@ def make_dataloaders(
                 drop_last=drop_last,
                 pad_last=pad_last,
                 fill_last=fill_last,
+                history_vars=history_vars,
+                history_length=history_length,
             )
 
         return [
@@ -672,6 +790,8 @@ def make_time_dep_dataloader(
     drop_last: bool = False,
     pad_last: bool = False,
     fill_last: bool = False,
+    history_vars: list[str] | None = None,
+    history_length: int = 0,
 ) -> DataLoader:
     """Given a multi-episode time series dataset, generate a DataLoader. This function does some pre-processing, and you should expect the resultant data to have the following properties:
         1 (optionally). Time slices where any of the input/target/state/extra vars are NaN are dropped
@@ -679,6 +799,13 @@ def make_time_dep_dataloader(
         2. The data is segmented into samples of length `segment_length` with `segment_overlap` overlap.
         3. Incomplete samples at the end of the episode have their data and times forward-filled.
         4. Samples where input/target/state/extra vars contain NaN are dropped, or error is raised.
+        5 (optionally). Every sample carries the past of its episode in the variables "<var>_history" of the `history_vars`,
+        which are handed to the state initialization beside the first time step of the state_init_vars.
+        - Dims are (sample, history, *other dims of var): the `history_length` time steps before the first step of the sample, most recent last.
+        - A sample that starts mid-episode gets the steps of the episode before it, whatever the segment length and overlap.
+        - Before the first time step of the episode the history repeats that first step, so a sample at the start of an episode gets it `history_length` times.
+        - A NaN in the past (a gap kept by "drop_segment") takes the next later value that is not NaN. The history never holds a NaN.
+        - Time slices dropped by "drop_slice_any" or "drop_slice_all" are not steps, in the history as in the samples.
 
     Args:
         ds (xr.Dataset): Input dataset.
@@ -698,6 +825,8 @@ def make_time_dep_dataloader(
         drop_last (bool, optional): Whether to drop the final partial batch so all batches have the same shape. Defaults to False.
         pad_last (bool, optional): Whether to pad the final partial batch by repeating the last sample. Defaults to False.
         fill_last (bool, optional): Whether to fill the final partial batch with samples drawn at random from the rest of the epoch. Defaults to False.
+        history_vars (list[str], optional): Names of the variables whose past is attached to every sample, each one of the input/target/state/extra vars. Defaults to None.
+        history_length (int, optional): Number of time steps in the history, at least 1 with history_vars. Defaults to 0.
 
     Returns:
         DataLoader: DataLoader for training the model wrapping a XarrayPreppedDataset.
@@ -718,6 +847,8 @@ def make_time_dep_dataloader(
 
     training_vars = set(input_vars + target_vars + state_init_vars + extra_vars)
     ds = ds[training_vars]
+    history_vars = _checked_history_vars(ds, history_vars, history_length, training_vars)
+    history_var_names = [f"{history_var}{HISTORY_VAR_SUFFIX}" for history_var in history_vars]
     episode_var_dim, time_var_dim = episode_and_time_dims(ds, episode_coord, time_coord)
 
     # If dataset has 1D time, expand to 2D along the shot dimension.
@@ -825,6 +956,17 @@ def make_time_dep_dataloader(
         if sample_ds.sizes[DEFAULT_SAMPLE_DIM] == 0:
             raise ValueError("All samples were dropped due to NaN values. Cannot create DataLoader.")
 
+    sample_ds = _sample_history(
+        ds_episodes=ds,
+        sample_ds=sample_ds,
+        history_vars=history_vars,
+        history_length=history_length,
+        episode_dim=episode_var_dim,
+        time_dim=time_var_dim,
+        segment_stride=segment_length - segment_overlap,
+        squeezed_dims=extraneous_dims,
+    )
+
     if batch_size is None:
         batch_size = len(sample_ds[DEFAULT_SAMPLE_DIM])
 
@@ -835,7 +977,7 @@ def make_time_dep_dataloader(
         target_vars=target_vars,
         convert_xr_to_jnp=convert_xr_to_jnp,
         time_dep_metadata=TrainingMetadata.TimeDepMetadata(
-            state_init_vars=state_init_vars, time_coord=time_coord, time_dim=time_dim_sample_ds
+            state_init_vars=state_init_vars, time_coord=time_coord, time_dim=time_dim_sample_ds, history_vars=history_var_names
         ),
     )
 

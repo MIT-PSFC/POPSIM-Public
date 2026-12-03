@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import equinox as eqx
 
@@ -17,6 +17,8 @@ class TrainingMetadata:
         state_init_vars: list[str]
         time_coord: str
         time_dim: str
+        # Variables without a time dimension that hold the past of each sample, handed to the state initialization as-is
+        history_vars: list[str] = field(default_factory=list)
 
     sample_coord: str
     sample_dim: str
