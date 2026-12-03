@@ -62,18 +62,22 @@ def contiguous_true_end_of_axis_mask(arr: np.ndarray, axis: int) -> np.ndarray:
     return mask
 
 
-def forward_fill_nans(ys: Array) -> Array:
-    """Use the internal diffrax function to forward fill NaNs in an array.
+def forward_fill_nans(ys: ArrayLike) -> Array:
+    """Forward fill the NaNs of an array along its first axis, with the internal diffrax function.
 
     Args:
-        ys (Array): A 1D array with NaN values.
+        ys (ArrayLike): An array of shape (times, *channels) with NaN values.
 
     Returns:
-        Array: The array with NaN values forward filled.
+        Array: The array with every NaN replaced by the last earlier value of its channel that is not NaN.
+            A NaN without an earlier value is kept.
+
+    Raises:
+        ValueError: if ys has no time axis.
     """
-    # Error if the array is not 1D
-    if ys.ndim != 1:
-        raise ValueError("Input array must be 1D.")
+    ys = jnp.asarray(ys)
+    if ys.ndim == 0:
+        raise ValueError("Input array must have a leading time axis.")
 
     if ys.size == 0:
         return ys

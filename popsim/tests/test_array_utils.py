@@ -119,6 +119,17 @@ def test_contiguous_true_end_of_axis_mask(arr, axis, expected):
         (jnp.array([1.0, 2.0, 3.0]), jnp.array([1.0, 2.0, 3.0])),
         # Test case 7: Empty array
         (jnp.array([]), jnp.array([])),
+        # Test case 8: Channels after the time axis are filled one by one
+        # time: 0, 1, 2, 3
+        # channel 0: 1.0, NaN, 3.0, NaN
+        # channel 1: NaN, 2.0, NaN, 4.0
+        # result:
+        # channel 0: 1.0, 1.0, 3.0, 3.0
+        # channel 1: NaN, 2.0, 2.0, 4.0
+        (
+            jnp.array([[1.0, jnp.nan], [jnp.nan, 2.0], [3.0, jnp.nan], [jnp.nan, jnp.nan]]),
+            jnp.array([[1.0, jnp.nan], [1.0, 2.0], [3.0, 2.0], [3.0, 2.0]]),
+        ),
     ]
 )
 def test_forward_fill_nans(ys, expected_output):
@@ -128,9 +139,7 @@ def test_forward_fill_nans(ys, expected_output):
 @pytest.mark.parametrize(
     "ys",
     [
-        # Test case 1: Non-1D array
-        jnp.array([[1.0, 2.0], [3.0, 4.0]]),
-        # Test case 2: Scalar input
+        # Scalar input, without a time axis to fill along
         jnp.array(1.0),
     ]
 )
