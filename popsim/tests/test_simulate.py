@@ -460,3 +460,52 @@ def test_discrete_stepper_carries_returned_state():
     expected = 2.0 ** jnp.arange(6)
     assert jnp.allclose(out["output"].y, expected[:, jnp.newaxis] * jnp.ones(2))
     assert jnp.allclose(out["state"].x, out["output"].y)
+
+
+def test_discrete_field_of_substate_in_dict_carried_not_integrated():
+    """A discrete field of a state held in a dict is the next value under simple Euler, and diffrax refuses the state"""
+
+    class HybridPair(TimeDepModule):
+        """Two HybridExample states in a dict, each bouncing between -1 and 1"""
+
+        @chex.dataclass
+        class State:
+            children: dict
+
+        @chex.dataclass
+        class Inputs:
+            speed: float
+
+        @chex.dataclass
+        class Output:
+            pass
+
+        def __call__(self, state: "HybridPair.State", inputs: "HybridPair.Inputs") -> tuple["HybridPair.State", "HybridPair.Output"]:
+            child_module = HybridExample()
+            child_inputs = HybridExample.Inputs(speed=inputs.speed, ylims=(-1.0, 1.0))
+            children_out = {}
+            for name, child_state in state.children.items():
+                child_state_out, _ = child_module(child_state, child_inputs)
+                children_out[name] = child_state_out
+            return HybridPair.State(children=children_out), HybridPair.Output()
+
+    time_base = simulate.make_time_base(0.0, 3.0, 1e-2)
+    children = {"rising": HybridExample.State(y=0.0, sign=1), "falling": HybridExample.State(y=0.0, sign=-1)}
+    initial_state = HybridPair.State(children=children)
+    sim_input = SimInput(time=time_base, initial_state=initial_state, inputs=HybridPair.Inputs(speed=1.0))
+
+    out = simulate.simulate(HybridPair(), sim_input, stepper_type=StepperType.SIMPLE_EULER, return_xarray=False)
+    sign_rising = out["state"].children["rising"].sign
+    sign_falling = out["state"].children["falling"].sign
+    position_rising = out["state"].children["rising"].y
+    # An integrated sign would drift off 1 by the time step every step
+    assert jnp.all(jnp.abs(sign_rising) == 1)
+    assert jnp.all(jnp.abs(sign_falling) == 1)
+    assert int(sign_rising[0]) == 1
+    assert int(sign_rising[-1]) == -1
+    assert int(sign_falling[0]) == -1
+    assert int(sign_falling[-1]) == 1
+    assert float(jnp.max(position_rising)) < 1.05
+
+    with pytest.raises(ValueError, match=r"completely continuous.*rising.*sign"):
+        simulate.simulate(HybridPair(), sim_input, stepper_type=StepperType.DIFFRAX_TSIT5, return_xarray=False)

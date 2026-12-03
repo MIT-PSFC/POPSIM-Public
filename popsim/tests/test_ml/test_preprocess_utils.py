@@ -310,6 +310,35 @@ def test_shift_time_to_not_nan(ds, how, subset, expected):
     result = shift_time_to_not_nan(ds, episode_dim, time_coord, time_dim, how=how, subset=subset)
     xr.testing.assert_identical(result, expected)
 
+
+@pytest.mark.parametrize("time_dim_indexed", [False, True])
+def test_expand_time_dim_time_on_dimension_of_another_name(time_dim_indexed):
+    """A 1D time coordinate is expanded along the episodes whatever its dimension is called, and the inputs stay as given"""
+    time = np.array([0.0, 0.1, 0.2])
+    values = np.arange(6.0).reshape(2, 3)
+    ds_same_name = xr.Dataset({"x": (("shot", "time"), values)}, coords={"shot": [0, 1], "time": time})
+    coords_other_name = {"shot": [0, 1], "time": (("t",), time)}
+    if time_dim_indexed:
+        coords_other_name["t"] = [0, 10, 20]
+    ds_other_name = xr.Dataset({"x": (("shot", "t"), values)}, coords=coords_other_name)
+    ds_same_name_given = ds_same_name.copy(deep=True)
+    ds_other_name_given = ds_other_name.copy(deep=True)
+
+    ds_same_name_expanded, time_dim_same_name = expand_time_dim(ds_same_name, "shot", "time", "time_slice")
+    ds_other_name_expanded, time_dim_other_name = expand_time_dim(ds_other_name, "shot", "time", "time_slice")
+
+    assert time_dim_same_name == time_dim_other_name == "time_slice"
+    xr.testing.assert_identical(ds_same_name, ds_same_name_given)
+    xr.testing.assert_identical(ds_other_name, ds_other_name_given)
+    if time_dim_indexed:
+        # The index of the old dimension stays as a plain coordinate on the new one
+        assert ds_other_name_expanded["t"].dims == ("time_slice",)
+        assert "t" not in ds_other_name_expanded.indexes
+        ds_other_name_expanded = ds_other_name_expanded.drop_vars("t")
+    xr.testing.assert_identical(ds_other_name_expanded, ds_same_name_expanded)
+    np.testing.assert_allclose(ds_other_name_expanded["time"].values, np.tile(time, (2, 1)))
+
+
 @pytest.mark.parametrize("multishot", [True, False])
 def test_shift_time_to_not_nan_cmod(cmod_data_with_energy_mask, multishot):
     ds = cmod_data_with_energy_mask

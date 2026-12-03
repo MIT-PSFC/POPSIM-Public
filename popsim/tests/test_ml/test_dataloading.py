@@ -607,7 +607,8 @@ def _nan_slices_dataset(nan_slices_by_shot: list[list[int]], time_layout: str, n
     """Shots on one timebase, each all NaN at its own slices, with a second coordinate on the time dimension.
 
     time_layout "2d" holds time on (shot, time_idx), "2d_indexed" also gives time_idx an index,
-    and "1d" holds one time for every shot on a time dimension.
+    "1d" holds one time for every shot on a time dimension, "1d_other_dim" holds it on a dimension of another name,
+    and "1d_other_dim_indexed" also gives that dimension an index.
     """
     num_shots = len(nan_slices_by_shot)
     num_rho = 3
@@ -618,9 +619,11 @@ def _nan_slices_dataset(nan_slices_by_shot: list[list[int]], time_layout: str, n
         signal[shot_idx, nan_slices] = np.nan
         profile[shot_idx, nan_slices] = np.nan
     coords = {"shot": np.arange(1, num_shots + 1), "rho": np.linspace(0.0, 1.0, num_rho)}
-    if time_layout == "1d":
-        time_dim = "time"
+    if time_layout.startswith("1d"):
+        time_dim = "time" if time_layout == "1d" else "t"
         coords["time"] = ((time_dim,), time)
+        if time_layout == "1d_other_dim_indexed":
+            coords[time_dim] = np.arange(num_times) * 10
     else:
         time_dim = "time_idx"
         coords["time"] = (("shot", time_dim), np.tile(time, (num_shots, 1)))
@@ -635,7 +638,7 @@ def _nan_slices_dataset(nan_slices_by_shot: list[list[int]], time_layout: str, n
 
 @pytest.mark.parametrize("method", ["drop_slice_all", "drop_slice_any"])
 @pytest.mark.parametrize("nan_slices_by_shot", [[[2], []], [[1, 2], []], [[0, 3], [2]]])
-@pytest.mark.parametrize("time_layout", ["1d", "2d_indexed"])
+@pytest.mark.parametrize("time_layout", ["1d", "1d_other_dim", "1d_other_dim_indexed", "2d_indexed"])
 def test_time_dep_dl_drops_nan_slices_same_with_indexed_time_dim(method, nan_slices_by_shot, time_layout):
     """Dropping NaN time slices gives the same samples whether or not the time dimension carries an index.
 

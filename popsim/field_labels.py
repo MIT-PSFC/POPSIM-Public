@@ -1,8 +1,9 @@
 from collections.abc import Callable
-from dataclasses import dataclass, field, fields, is_dataclass, replace
+from dataclasses import field, fields, is_dataclass, replace
 
-import chex
 import equinox as eqx
+import jax
+from jaxtyping import PyTree
 
 
 def discrete_time_field(**kwargs) -> field:
@@ -72,29 +73,61 @@ def is_no_save(f: field) -> bool:
     return f.metadata.get("no_save", False)
 
 
-def create_filter_spec(obj: dataclass, field_condition: Callable[[field], bool]) -> dataclass:
-    """Given a dataclass, create a new dataclass with the same structure,
-    but with the fields replaced by whether they satisfy a specified condition.
+def _is_dataclass_instance(obj) -> bool:
+    """Whether obj is an instance of a dataclass, not a dataclass type"""
+    return is_dataclass(obj) and not isinstance(obj, type)
+
+
+def _is_not_container(node) -> bool:
+    """Whether node is anything but a dict, list, or tuple, the containers a filter spec is searched through"""
+    return not isinstance(node, dict | list | tuple)
+
+
+def create_filter_spec(obj: PyTree, field_condition: Callable[[field], bool]) -> PyTree:
+    """Create the filter spec of a state: True at the dataclass fields that satisfy a condition, False everywhere else.
+
+    A field that satisfies the condition is marked as a whole, whatever it holds.
+    Any other field is searched for dataclasses, directly and through dicts, lists, and tuples,
+    so a labeled field counts wherever its dataclass sits in the state.
+    A dataclass without a marked field at any depth is False as a whole, like every other value that is not a container.
 
     Args:
-        obj (dataclass): dataclass to create the filter spec for.
+        obj (PyTree): dataclass to create the filter spec for, or a dict, list, or tuple that may hold dataclasses.
         field_condition (Callable[[field], bool]): Function that defines the condition for each field.
 
     Returns:
-        dataclass: Filter spec based on the specified condition.
+        PyTree: Filter spec, a prefix of the structure of obj that equinox filters accept.
+            A dataclass holding a marked field is rebuilt with dataclasses.replace, so its class has to accept booleans for its fields.
     """
-    if not is_dataclass(obj):
-        return obj
+    if not _is_dataclass_instance(obj):
+
+        def _node_filter_spec(node):
+            if _is_dataclass_instance(node):
+                return create_filter_spec(node, field_condition)
+            return False
+
+        # Only dicts, lists, and tuples are searched, every other node is handed over whole:
+        # a dataclass gets its filter spec, and anything else (an array, an xarray object, None) is False as a whole.
+        return jax.tree.map(_node_filter_spec, obj, is_leaf=_is_not_container)
 
     def is_static_field(f: field) -> bool:
         return f.metadata.get("static", False)
 
     non_static_fields = [f for f in fields(obj) if not is_static_field(f)]
 
-    field_filter_spec = {
-        f.name: create_filter_spec(getattr(obj, f.name), field_condition) if is_dataclass(getattr(obj, f.name)) else field_condition(f)
-        for f in non_static_fields
-    }
+    field_filter_spec = {}
+    for f in non_static_fields:
+        if field_condition(f):
+            field_filter_spec[f.name] = True
+        else:
+            field_value = getattr(obj, f.name)
+            field_filter_spec[f.name] = create_filter_spec(field_value, field_condition)
+
+    # Without a marked field the dataclass is never rebuilt:
+    # replace() runs the __init__ and the converters of the class, which need not accept booleans (an equinox layer).
+    filter_spec_leaves = jax.tree.leaves(field_filter_spec)
+    if all(leaf is False for leaf in filter_spec_leaves):
+        return False
 
     return replace(
         obj,
@@ -102,27 +135,27 @@ def create_filter_spec(obj: dataclass, field_condition: Callable[[field], bool])
     )
 
 
-def partition_discrete_cont(obj: chex.dataclass) -> tuple[chex.dataclass, chex.dataclass]:
-    """Partition a dataclass into discrete time and continuous time fields.
+def partition_discrete_cont(obj: PyTree) -> tuple[PyTree, PyTree]:
+    """Partition a state into discrete time and continuous time fields.
 
     Args:
-        obj (chex.dataclass): dataclass to partition.
+        obj (PyTree): state to partition, a dataclass or a dict, list, or tuple that may hold dataclasses.
 
     Returns:
-        tuple[chex.dataclass, chex.dataclass]: discrete time fields, continuous time fields.
+        tuple[PyTree, PyTree]: discrete time fields, continuous time fields.
     """
     filter_spec = create_filter_spec(obj, is_discrete_time)
     return eqx.partition(obj, filter_spec)
 
 
-def partition_save_no_save(obj: chex.dataclass) -> tuple[chex.dataclass, chex.dataclass]:
-    """Partition a dataclass into fields that should be saved and those that should not be saved.
+def partition_save_no_save(obj: PyTree) -> tuple[PyTree, PyTree]:
+    """Partition a state, inputs, or output into fields that should be saved and those that should not be saved.
 
     Args:
-        obj (chex.dataclass): dataclass to partition.
+        obj (PyTree): pytree to partition, a dataclass or a dict, list, or tuple that may hold dataclasses.
 
     Returns:
-        tuple[chex.dataclass, chex.dataclass]: fields that should be saved, fields that should not be saved.
+        tuple[PyTree, PyTree]: fields that should be saved, fields that should not be saved.
     """
     filter_spec = create_filter_spec(obj, is_no_save)
     no_save, save = eqx.partition(obj, filter_spec)

@@ -1,6 +1,7 @@
 from dataclasses import field
 
 import chex
+import equinox as eqx
 import jax
 import pytest
 
@@ -187,3 +188,99 @@ def test_discrete_no_save_field(state_classes, state_instance):
     assert getattr(no_saves.sub_state, 'discrete_no_save_field') == s.sub_state.discrete_no_save_field
     assert getattr(conts.sub_state, 'discrete_no_save_field') is None
     assert getattr(saves.sub_state, 'discrete_no_save_field') is None
+
+
+@pytest.fixture
+def container_state():
+    """State whose labeled fields sit in dataclasses held by a dict, a list, and a tuple, and on fields holding a dataclass or a dict"""
+
+    @chex.dataclass
+    class Child:
+        discrete_count: int = discrete_time_field(default=0)
+        cont_value: float = 0.0
+        scratch_value: float = no_save_field(default=0.0)
+
+    @chex.dataclass
+    class State:
+        children_by_name: dict
+        children_list: list
+        children_tuple: tuple
+        discrete_child: Child = discrete_time_field()
+        scratch_child: Child = no_save_field()
+        scratch_by_name: dict = no_save_field()
+        cont_value: float = 0.5
+
+    state = State(
+        children_by_name={"first": Child(discrete_count=1, cont_value=1.5, scratch_value=10.5), "plain": 2.5},
+        children_list=[Child(discrete_count=2, cont_value=3.5, scratch_value=11.5)],
+        children_tuple=(4.5, Child(discrete_count=3, cont_value=5.5, scratch_value=12.5)),
+        discrete_child=Child(discrete_count=4, cont_value=6.5, scratch_value=13.5),
+        scratch_child=Child(discrete_count=5, cont_value=7.5, scratch_value=14.5),
+        scratch_by_name={"child": Child(discrete_count=6, cont_value=8.5, scratch_value=15.5), "plain": 9.5},
+    )
+    return State, Child, state
+
+
+def _sorted_leaf_values(tree) -> list[float]:
+    """Leaves of a partition as sorted floats"""
+    leaves = jax.tree.leaves(tree)
+    return sorted(float(leaf) for leaf in leaves)
+
+
+def test_filter_spec_marks_labeled_fields_inside_containers(container_state):
+    """A labeled field is marked wherever its dataclass sits, and a labeled field holding a dataclass is marked whole"""
+    State, Child, state = container_state
+    child_spec = Child(discrete_count=True, cont_value=False, scratch_value=False)
+    expected = State(
+        children_by_name={"first": child_spec, "plain": False},
+        children_list=[child_spec],
+        children_tuple=(False, child_spec),
+        discrete_child=True,
+        scratch_child=child_spec,
+        scratch_by_name={"child": child_spec, "plain": False},
+        cont_value=False,
+    )
+    result = create_filter_spec(state, lambda f: f.metadata.get("discrete_state", False))
+    chex.assert_trees_all_equal(result, expected)
+
+
+def test_partition_discrete_cont_splits_fields_inside_containers(container_state):
+    """Every leaf of the state is in exactly one partition, the discrete one holding the labeled fields at any depth"""
+    _, _, state = container_state
+    discretes, conts = jax.jit(partition_discrete_cont)(state)
+    # The labeled counts in the containers and in the unsaved fields, then every leaf of the child labeled as a whole
+    assert _sorted_leaf_values(discretes) == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 6.5, 13.5]
+    assert _sorted_leaf_values(conts) == [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 14.5, 15.5]
+
+
+def test_partition_save_no_save_splits_fields_inside_containers(container_state):
+    """A recording drops the unsaved fields at any depth, and a child or a dict labeled unsaved is dropped whole"""
+    _, _, state = container_state
+    saves, no_saves = jax.jit(partition_save_no_save)(state)
+    # The labeled scratch values in the containers and in the discrete child,
+    # then every leaf of the child and of the dict labeled as a whole
+    assert _sorted_leaf_values(no_saves) == [5.0, 6.0, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5, 14.5, 15.5]
+    assert _sorted_leaf_values(saves) == [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.5, 6.5]
+
+
+def test_partition_leaves_dataclass_without_labels_whole():
+    """A dataclass without a labeled field is never rebuilt, so one whose constructor takes no field values partitions too"""
+
+    @chex.dataclass
+    class State:
+        layers_by_name: dict
+        layer: eqx.nn.Linear
+        discrete_count: int = discrete_time_field(default=0)
+
+    key = jax.random.key(0)
+    layer = eqx.nn.Linear(2, 3, key=key)
+    state = State(layers_by_name={"first": layer}, layer=layer, discrete_count=7)
+
+    result = create_filter_spec(state, lambda f: f.metadata.get("discrete_state", False))
+    expected = State(layers_by_name={"first": False}, layer=False, discrete_count=True)
+    chex.assert_trees_all_equal(result, expected)
+
+    discretes, conts = partition_discrete_cont(state)
+    num_layer_leaves = len(jax.tree.leaves(layer))
+    assert jax.tree.leaves(discretes) == [7]
+    assert len(jax.tree.leaves(conts)) == 2 * num_layer_leaves

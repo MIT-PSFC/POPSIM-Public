@@ -166,22 +166,27 @@ def trim_time_to_not_nan(
     return maybe_groupby_and_map(ds, episode_dim, _trim_time_to_not_nan)
 
 
-def expand_time_dim(ds, episode_dim, time_coord, time_dim_new) -> tuple[xr.Dataset, str, str]:
-    """Expand the time dimension of a dataset to 2D along the episode dimension.
+def expand_time_dim(ds, episode_dim, time_coord, time_dim_new) -> tuple[xr.Dataset, str]:
+    """Expand the time dimension of a dataset to 2D along the episode dimension, leaving the dataset passed in unchanged.
 
     Args:
         ds (xr.Dataset): The dataset to be expanded.
         episode_dim (str): The name of the episode dimension (e.g. "shot").
-        time_coord (str): The name of the original time dimension which will become the time coordinate (e.g. "time").
-        time_dim_new (str): The name of the new time dimension (e.g. "time_slice"). Defaults to "time_slice".
+        time_coord (str): The name of the 1D time coordinate (e.g. "time"), on a dimension of the same or of another name.
+        time_dim_new (str): The name of the new time dimension (e.g. "time_slice").
 
     Returns:
         tuple[xr.Dataset, str]: The expanded dataset, and the name of the new time dimension.
     """
-
-    ds[time_coord] = ds[time_coord].expand_dims(dim={episode_dim: ds.sizes[episode_dim]})
-    ds = ds.rename_dims({time_coord: time_dim_new})
-    ds[time_dim_new] = np.arange(ds.sizes[time_dim_new])
+    (time_dim,) = ds[time_coord].dims
+    if time_dim in ds.indexes:
+        # An index of the old time dimension becomes a plain coordinate, the new dimension gets an index below
+        ds = ds.reset_index(time_dim)
+    time_expanded = ds[time_coord].expand_dims(dim={episode_dim: ds.sizes[episode_dim]})
+    ds = ds.assign_coords({time_coord: time_expanded})
+    ds = ds.rename_dims({time_dim: time_dim_new})
+    time_dim_new_values = np.arange(ds.sizes[time_dim_new])
+    ds = ds.assign_coords({time_dim_new: time_dim_new_values})
     return ds, time_dim_new
 
 
