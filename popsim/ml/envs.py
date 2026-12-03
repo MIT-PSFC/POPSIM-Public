@@ -29,10 +29,11 @@ def call_module_eval_env(env: "ModuleEvalEnv", env_input: ModuleEvalEnvInput, ma
     Args:
         env (ModuleEvalEnv): the environment to run.
         env_input (ModuleEvalEnvInput): the input to the environment.
-        max_step_mult (int, optional): the maximum number of diffeqsolve steps is the number of time steps in env_input times this quantity. Defaults to 2.
+        max_step_mult (int, optional): the maximum number of diffeqsolve steps is the number of time steps in env_input times this quantity. Defaults to 10.
 
     Raises:
-        ValueError: if the input types for initial_state and inputs are invalid.
+        ValueError: if the input types for initial_state and inputs are invalid,
+            or if the stepper of the env is a diffrax one and the state holds a discrete field.
 
     Returns:
         diffrax.Solution: the solution of the simulation.

@@ -123,7 +123,7 @@ def test_simulate_discrete(pure_discrete_time_module, return_xarray, stepper_typ
 
     # Expect an error if the stepper type is Diffrax.
     if stepper_type in [simulate.StepperType.DIFFRAX_EULER, simulate.StepperType.DIFFRAX_TSIT5, simulate.StepperType.DIFFRAX_DOPRI5]:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="completely continuous"):
             sol = simulate.simulate(module, sim_inputs, stepper_type=stepper_type, return_xarray=return_xarray)
         return
     else:
@@ -155,7 +155,7 @@ def test_simulate_hybrid_module(hybrid_time_module, return_xarray, stepper_type,
 
     # Expect an error if the stepper type is Diffrax.
     if stepper_type in [simulate.StepperType.DIFFRAX_EULER, simulate.StepperType.DIFFRAX_TSIT5, simulate.StepperType.DIFFRAX_DOPRI5]:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="completely continuous"):
             sol = simulate.simulate(module, sim_inputs, stepper_type=stepper_type, return_xarray=return_xarray)
         return
     else:

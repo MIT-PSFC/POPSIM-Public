@@ -45,20 +45,8 @@ class StepperType(IntEnum):
     DISCRETE = 5  # _discrete_simulate, the module returns its next state
 
 
-def _check_sim_inputs(module: TimeDepModule, sim_inputs: typing.Sequence[SimInput], stepper_type: StepperType):
+def _check_sim_inputs(sim_inputs: typing.Sequence[SimInput]):
     """Perform checks of the simulation inputs."""
-
-    # Check if the state has any discrete components when using Diffrax. If so, raise an error.
-    if stepper_type in _DIFFRAX_SOLVERS:
-
-        def _has_discrete_state(sim_input):
-            discrete_state, _ = partition_discrete_cont(sim_input.initial_state)
-            discrete_leaves = jax.tree.leaves(discrete_state)
-            return len(discrete_leaves) > 0
-
-        has_discrete_state = any(_has_discrete_state(sim_input) for sim_input in sim_inputs)
-        if has_discrete_state:
-            raise ValueError("State must be completely continuous when using Diffrax for the simulation.")
 
     # If PRNGModule.State is in the state, check that the seed is unique for each simulation.
     # If not, issue a warning.
@@ -118,7 +106,7 @@ def simulate(
     if not isinstance(sim_inputs, typing.Sequence):
         sim_inputs = [sim_inputs]
 
-    _check_sim_inputs(module, sim_inputs, stepper_type)
+    _check_sim_inputs(sim_inputs)
 
     # Resolve the input specifications to paths.
     sim_inputs = input_specs_to_paths(sim_inputs=sim_inputs, interp_type=interp_type)
@@ -218,7 +206,22 @@ def _diffrax_simulate(
     max_steps: int = config["DIFFRAX_MAX_STEPS"],
     solver: diffrax.AbstractAdaptiveSolver | None = None,
 ) -> diffrax.Solution:
-    """Function for simulating a single case using diffrax. Default solver is Dopri5."""
+    """Function for simulating a single case using diffrax. Default solver is Tsit5.
+
+    Raises:
+        ValueError: if the state holds a discrete field.
+    """
+    # Diffrax integrates every state leaf, and a module returns the next value of a discrete field, not a derivative.
+    # Which fields are discrete is part of the state structure, so this raises while tracing.
+    discrete_state, _ = partition_discrete_cont(sim_input.initial_state)
+    discrete_paths_and_leaves = jax.tree.leaves_with_path(discrete_state)
+    if discrete_paths_and_leaves:
+        discrete_field_names = [jax.tree_util.keystr(path) for path, _ in discrete_paths_and_leaves]
+        raise ValueError(
+            "State must be completely continuous when using Diffrax for the simulation, "
+            f"but these state fields are discrete: {discrete_field_names}. "
+            "Use StepperType.SIMPLE_EULER, or StepperType.DISCRETE for a module that returns its whole next state."
+        )
 
     if solver is None:
         solver = diffrax.Tsit5()
