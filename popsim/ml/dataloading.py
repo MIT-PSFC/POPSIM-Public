@@ -367,6 +367,13 @@ def _drop_nan_and_repad(ds_orig, time_var_dim, how, subset):
     if new_size < original_size:
         n_pad = original_size - new_size
         ds_padded = ds_cleaned.pad({time_var_dim: (0, n_pad)}, constant_values=np.nan)
+        if time_var_dim in ds_orig.indexes:
+            # An index on the time dimension only labels positions here (a 1D time expanded along the episodes gets one).
+            # The kept slices move up to the front, so the episode keeps the labels it had:
+            # the padded index skips the dropped positions and ends in one NaN per dropped slice,
+            # and combining the episodes aligns on it, which puts the dropped slices back or fails on the repeated NaN.
+            # Only the index variable is assigned, any other coordinate on the dimension stays with its slices.
+            ds_padded = ds_padded.assign_coords({time_var_dim: ds_orig[time_var_dim].variable})
         return ds_padded
     else:
         return ds_cleaned

@@ -603,6 +603,79 @@ def test_time_dep_dl_nan_handling_intermittent(method, expected):
             assert np.allclose(dl.ds[var].data, expected[var].data, equal_nan=True, atol=1e-06)
 
 
+def _nan_slices_dataset(nan_slices_by_shot: list[list[int]], time_layout: str, num_times: int) -> xr.Dataset:
+    """Shots on one timebase, each all NaN at its own slices, with a second coordinate on the time dimension.
+
+    time_layout "2d" holds time on (shot, time_idx), "2d_indexed" also gives time_idx an index,
+    and "1d" holds one time for every shot on a time dimension.
+    """
+    num_shots = len(nan_slices_by_shot)
+    num_rho = 3
+    time = np.arange(num_times) * 0.1
+    signal = np.arange(num_shots * num_times, dtype=float).reshape(num_shots, num_times)
+    profile = np.arange(num_shots * num_times * num_rho, dtype=float).reshape(num_shots, num_times, num_rho)
+    for shot_idx, nan_slices in enumerate(nan_slices_by_shot):
+        signal[shot_idx, nan_slices] = np.nan
+        profile[shot_idx, nan_slices] = np.nan
+    coords = {"shot": np.arange(1, num_shots + 1), "rho": np.linspace(0.0, 1.0, num_rho)}
+    if time_layout == "1d":
+        time_dim = "time"
+        coords["time"] = ((time_dim,), time)
+    else:
+        time_dim = "time_idx"
+        coords["time"] = (("shot", time_dim), np.tile(time, (num_shots, 1)))
+        if time_layout == "2d_indexed":
+            coords[time_dim] = np.arange(num_times) * 10
+    coords["time_ms"] = ((time_dim,), time * 1e3)
+    return xr.Dataset(
+        data_vars={"signal": (("shot", time_dim), signal), "profile": (("shot", time_dim, "rho"), profile)},
+        coords=coords,
+    )
+
+
+@pytest.mark.parametrize("method", ["drop_slice_all", "drop_slice_any"])
+@pytest.mark.parametrize("nan_slices_by_shot", [[[2], []], [[1, 2], []], [[0, 3], [2]]])
+@pytest.mark.parametrize("time_layout", ["1d", "2d_indexed"])
+def test_time_dep_dl_drops_nan_slices_same_with_indexed_time_dim(method, nan_slices_by_shot, time_layout):
+    """Dropping NaN time slices gives the same samples whether or not the time dimension carries an index.
+
+    A 1D time is expanded along the shots onto an indexed time dimension, and a 2D time may sit on an indexed one.
+    The shots are combined after each has dropped its slices, which must not align them on that index:
+    a dropped slice would return as NaN, and two dropped slices of one shot repeat an index value.
+    """
+    num_times = 5
+    loader_datasets = {}
+    for layout in ("2d", time_layout):
+        ds = _nan_slices_dataset(nan_slices_by_shot, layout, num_times)
+        dl = make_time_dep_dataloader(
+            ds=ds,
+            time_coord="time",
+            episode_coord="shot",
+            state_init_vars=["signal"],
+            input_vars=["signal"],
+            target_vars=["profile"],
+            convert_xr_to_jnp=False,
+            batch_size=None,
+            shuffle=False,
+            nan_handling=method,
+        )
+        loader_datasets[layout] = dl.ds
+    ds_loader = loader_datasets[time_layout]
+    ds_loader_reference = loader_datasets["2d"]
+
+    # Every shot is kept: its remaining slices move up and the last one is forward-filled
+    assert ds_loader["shot"].values.tolist() == [1, 2]
+    kept_slices = [time_idx for time_idx in range(num_times) if time_idx not in nan_slices_by_shot[0]]
+    num_kept = len(kept_slices)
+    signal_first_shot = ds_loader["signal"].values[0]
+    np.testing.assert_allclose(signal_first_shot[:num_kept], np.asarray(kept_slices, dtype=float))
+    np.testing.assert_allclose(signal_first_shot[num_kept:], kept_slices[-1])
+
+    # The second coordinate on the time dimension follows the kept slices of each shot
+    for name in ["signal", "profile", "time", "shot", "time_ms"]:
+        np.testing.assert_allclose(ds_loader[name].values, ds_loader_reference[name].values, equal_nan=True)
+
+
 @pytest.mark.parametrize("time_dep", [True, False])
 def test_make_dataloaders_handles_list_arguments(time_dep: bool):
     """Verify make_dataloaders applies list-valued args to the matching dataset index."""
