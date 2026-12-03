@@ -184,3 +184,6 @@ slurm/
 
 # User-generated checkpoints (must force add any checkpoints that should be included in version control)
 popsim/checkpoints/
+
+# Figures and other outputs written by the tests
+popsim/tests/test_outputs/
