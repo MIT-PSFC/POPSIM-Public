@@ -930,6 +930,44 @@ def test_time_dep_dl_empty_state_init_vars(convert_xr_to_jnp):
     assert env_input.inputs["input_2"].shape == (2, 4, 3)
 
 
+@pytest.mark.parametrize("convert_xr_to_jnp", [True, False])
+def test_time_dep_dl_single_sample_keeps_sample_dim(convert_xr_to_jnp):
+    """A dataset of one episode taken whole is one sample, and its batch still leads with the sample dimension."""
+    num_times = 4
+    num_rho = 3
+    ds = xr.Dataset(
+        data_vars={
+            "input_1": (("shot", "time_idx"), np.array([[1.0, 1.1, 1.2, 1.3]])),
+            "profile": (("shot", "time_idx", "rho"), np.arange(num_times * num_rho, dtype=float).reshape(1, num_times, num_rho)),
+        },
+        coords={
+            "time": (("shot", "time_idx"), np.array([[0.0, 0.1, 0.2, 0.3]])),
+            "shot": [7],
+            "rho": [0, 0.5, 1],
+        },
+    )
+    dl = make_time_dep_dataloader(
+        ds=ds,
+        time_coord="time",
+        episode_coord="shot",
+        state_init_vars=["profile"],
+        input_vars=["input_1"],
+        target_vars=["profile"],
+        convert_xr_to_jnp=convert_xr_to_jnp,
+        batch_size=None,
+        shuffle=False,
+    )
+    assert dl.ds.sizes[DEFAULT_SAMPLE_DIM] == 1
+
+    (batch,) = list(dl)
+    env_input, targets = batch.get_inputs_and_targets()
+    assert env_input.time.shape == (1, num_times)
+    assert env_input.inputs["input_1"].shape == (1, num_times)
+    assert env_input.initial_state["profile"].shape == (1, num_rho)
+    assert targets["profile"].shape == (1, num_times, num_rho)
+    np.testing.assert_allclose(np.asarray(targets["profile"])[0], ds["profile"].values[0])
+
+
 def _sample_id_dataloader(n_samples: int, batch_size: int, fill_last: bool):
     """A shuffled time-independent dataloader over one episode whose input sample_id names each sample."""
     sample_id = np.arange(n_samples, dtype=float)
