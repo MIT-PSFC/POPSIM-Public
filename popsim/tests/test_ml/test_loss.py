@@ -47,6 +47,19 @@ test_cases = [
         "expected_exception": None,
         "loss_fn": "jnp",
     },
+    # Case 3b:
+    # "forward_fill" where every step has a different loss, 0.02, NaN, 0.08, 0.18
+    # The NaN takes the 0.02 before it and every other step keeps its loss:
+    # 0.25 * (0.02 + 0.02 + 0.10 + 0.26) = 0.1
+    {
+        "predictions": jnp.array([[1.0, 2.0], [jnp.nan, 4.0], [5.0, 6.0], [7.0, 8.0]]),
+        "targets": jnp.array([[1.1, 2.1], [3.1, 4.1], [5.2, 6.2], [7.3, 8.3]]),
+        "time": jnp.array([0.0, 0.5, 1.0, 1.5]),
+        "nan_strategy": "forward_fill",
+        "expected_result": 0.1,
+        "expected_exception": None,
+        "loss_fn": "jnp",
+    },
     # Case 4: Without NaNs, two features which are 0D time-evolving scalars
     # Each leaf carries only the time dim, so inside the vmap each feature is a 0D scalar
     {
