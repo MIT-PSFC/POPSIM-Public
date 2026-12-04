@@ -1,6 +1,7 @@
 import sys
 from pathlib import Path
 
+import jax
 import pytest
 from loguru import logger
 
@@ -8,6 +9,18 @@ logger.remove()
 logger.add(sys.stderr, colorize=True)
 
 TESTS_DIR = Path(__file__).parent
+
+
+@pytest.fixture(autouse=True, scope="module")
+def clear_jax_caches_after_module():
+    """Drop the compiled functions JAX caches once the tests of a module have run.
+
+    Every cached compiled function holds memory mappings of its machine code.
+    One process over the whole suite on a CPU node reaches the limit of the kernel on mappings,
+    and the compiler then fails with "Cannot allocate memory".
+    """
+    yield
+    jax.clear_caches()
 
 
 @pytest.fixture
