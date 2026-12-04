@@ -1,6 +1,7 @@
 from copy import deepcopy
 
 import jax
+import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import xarray as xr
@@ -17,8 +18,11 @@ from popsim.ml.dataloading import (
     make_time_indep_dataloader,
 )
 from popsim.modules.delay import DelayBuffer
+from popsim.modules.module_examples import InputIntegrator
 from popsim.simulate import StepperType
-from popsim.tests.fixtures import cmod_test_dataset, reduced_cmod_test_dataset
+from popsim.tests.figures import COLOR_GIVEN, COLOR_REFERENCE, save_dark_figure
+from popsim.tests.fixtures import cmod_test_dataset, reduced_cmod_test_dataset  # noqa: F401  (pytest fixture)
+from popsim.tests.input_alignment import InputIntegratorEnv
 
 
 def _run_dl_checks(dl, batch_size, expected_n_samps, shuffle, segment_length, convert_xr):
@@ -1286,8 +1290,125 @@ def test_time_dep_dl_history_prefills_delay_buffer_with_steps_before_segment():
     for sample_idx in range(delayed.shape[0]):
         shot_idx = shots.index(int(sample_shots[sample_idx]))
         start = int(sample_segment_idxs[sample_idx]) * segment_stride
-        # The buffer empties over delay_length steps, then the first step of the segment comes out
-        steps_replayed = np.maximum(np.arange(start - delay_length, start + 1), 0)
-        np.testing.assert_allclose(delayed[sample_idx, : delay_length + 1], inp[shot_idx, steps_replayed])
+        # The buffer empties over delay_length steps, then the steps of the segment come out, each delay_length steps late
+        steps_before_clip = np.arange(start - delay_length, start - delay_length + segment_length)
+        steps_replayed = np.maximum(steps_before_clip, 0)
+        np.testing.assert_allclose(delayed[sample_idx], inp[shot_idx, steps_replayed])
         num_mid_shot_samples += int(start >= delay_length)
     assert num_mid_shot_samples >= 4
+
+
+def test_segmented_rollout_matches_whole_shot_rollout(output_dir):
+    """A shot rolled out in segments is the whole-shot rollout cut in pieces, the first step of every segment included.
+
+    x of the dataset is the forward Euler sum of u, so a segment starts from the state the whole-shot rollout has there.
+    A segment whose first step received the input of another time would diverge from the whole-shot states at its second step.
+    The time steps are random, so a segment whose times sat one step off its inputs would diverge from them too.
+    """
+    segment_length = 8
+    shot_lengths = {7: 24, 3: 16}
+    shots = list(shot_lengths)
+    num_times = max(shot_lengths.values())
+    u = np.full((len(shots), num_times), np.nan)
+    x = np.full((len(shots), num_times), np.nan)
+    time = np.full((len(shots), num_times), np.nan)
+    rng = np.random.default_rng(0)
+    for shot_idx, shot in enumerate(shots):
+        length = shot_lengths[shot]
+        u_shot = rng.normal(size=length) * 100.0
+        time_steps = rng.uniform(0.0005, 0.002, size=length - 1)
+        time_after_start = np.cumsum(time_steps)
+        x_increments = time_steps * u_shot[:-1]
+        x_after_start = 1.0 + np.cumsum(x_increments)
+        u[shot_idx, :length] = u_shot
+        x[shot_idx, :length] = np.concatenate([[1.0], x_after_start])
+        time[shot_idx, :length] = np.concatenate([[0.0], time_after_start])
+    ds = xr.Dataset(
+        {"u": (("shot", "time_idx"), u), "x": (("shot", "time_idx"), x)},
+        coords={"shot": shots, "time": (("shot", "time_idx"), time)},
+    )
+
+    env = InputIntegratorEnv(module=InputIntegrator(), stepper=StepperType.SIMPLE_EULER)
+    rollouts = {}
+    for loader_name, loader_segment_length in (("segments", segment_length), ("whole shots", None)):
+        (dl,) = make_dataloaders(
+            datasets=[ds],
+            time_coord="time",
+            episode_coord="shot",
+            input_vars=["u"],
+            target_vars=["x"],
+            state_init_vars=["x"],
+            segment_length=loader_segment_length,
+            shuffle=False,
+        )
+        batch = next(iter(dl))
+        env_input, _ = batch.get_inputs_and_targets()
+        sol = jax.vmap(env)(env_input)
+        rollouts[loader_name] = {
+            "u_seen": np.asarray(sol.ys["output"].u_seen),
+            "x": np.asarray(sol.ys["state"].x),
+            "time": np.asarray(env_input.time),
+            "shots": dl.ds["shot"].values,
+            "dl": dl,
+        }
+
+    # The whole-shot rollout sees every input at its time and follows the forward Euler sum
+    whole = rollouts["whole shots"]
+    whole_by_shot = {}
+    for sample_idx, shot in enumerate(whole["shots"]):
+        shot_idx = shots.index(int(shot))
+        length = shot_lengths[int(shot)]
+        np.testing.assert_array_equal(whole["u_seen"][sample_idx, :length], u[shot_idx, :length])
+        np.testing.assert_allclose(whole["x"][sample_idx, :length], x[shot_idx, :length], rtol=1e-10, atol=1e-12)
+        whole_by_shot[int(shot)] = sample_idx
+
+    segments = rollouts["segments"]
+    segment_idxs = segments["dl"].ds["input_batch"].values
+    assert segments["u_seen"].shape == (5, segment_length)
+    num_mid_shot_segments = 0
+    for sample_idx, shot in enumerate(segments["shots"]):
+        shot_idx = shots.index(int(shot))
+        start = int(segment_idxs[sample_idx]) * segment_length
+        whole_sample_idx = whole_by_shot[int(shot)]
+        whole_steps = slice(start, start + segment_length)
+        np.testing.assert_array_equal(segments["u_seen"][sample_idx], whole["u_seen"][whole_sample_idx, whole_steps])
+        np.testing.assert_allclose(segments["x"][sample_idx], whole["x"][whole_sample_idx, whole_steps], rtol=1e-10, atol=1e-12)
+        # The segment steps on the times of its steps of the shot, the first within the rounding step the epsilon padding moves it
+        np.testing.assert_allclose(segments["time"][sample_idx], time[shot_idx, whole_steps], rtol=0, atol=1e-12)
+        # The first step of the segment receives the input of its time, not that of the step before the segment
+        assert segments["u_seen"][sample_idx, 0] == u[shot_idx, start]
+        if start > 0:
+            assert segments["u_seen"][sample_idx, 0] != u[shot_idx, start - 1]
+            num_mid_shot_segments += 1
+    assert num_mid_shot_segments == 3
+
+    segment_colors = ["#4CC9F0", "#F72585", "#B5E48C"]
+    fig, axes = plt.subplots(2, len(shots), figsize=(8 * len(shots), 9), constrained_layout=True, sharex="col", squeeze=False)
+    for column_idx, shot in enumerate(shots):
+        length = shot_lengths[shot]
+        steps = np.arange(length)
+        ax_input = axes[0, column_idx]
+        ax_state = axes[1, column_idx]
+        ax_input.step(steps, u[column_idx, :length], where="post", color=COLOR_GIVEN, linewidth=5, alpha=0.5, label="input given")
+        whole_sample_idx = whole_by_shot[shot]
+        ax_state.plot(
+            steps, whole["x"][whole_sample_idx, :length], color=COLOR_REFERENCE, linewidth=6, alpha=0.5, label="whole-shot rollout"
+        )
+        for sample_idx in np.nonzero(segments["shots"] == shot)[0]:
+            segment_idx = int(segment_idxs[sample_idx])
+            segment_steps = segment_idx * segment_length + np.arange(segment_length)
+            color = segment_colors[segment_idx]
+            ax_input.plot(segment_steps, segments["u_seen"][sample_idx], "o", color=color, markersize=6, label=f"segment {segment_idx}")
+            ax_state.plot(
+                segment_steps, segments["x"][sample_idx], "o-", color=color, markersize=5, linewidth=1, label=f"segment {segment_idx}"
+            )
+            for ax in (ax_input, ax_state):
+                ax.axvline(segment_steps[0], color=color, linestyle=":", linewidth=1)
+        ax_input.set_title(f"shot {shot}, {length} steps")
+        ax_input.set_ylabel("input the module received")
+        ax_state.set_ylabel("state")
+        ax_state.set_xlabel("step of the shot")
+        ax_input.legend()
+        ax_state.legend()
+    fig.suptitle("Rollouts of the segments of a shot against the rollout of the whole shot")
+    save_dark_figure(fig, output_dir / "segments_against_whole_shot.png")
