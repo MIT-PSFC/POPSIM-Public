@@ -7,7 +7,7 @@ from popsim import TimeDepModule, discrete_time_field
 from popsim.logic_utils import select_w_tuples
 
 """
-Contains three example modules for automated testing and educational purposes.
+Contains example modules for automated testing and educational purposes.
 See docs/notebooks/intro_to_modules.ipynb for a tutorial on how to use these modules.
 """
 
@@ -167,3 +167,55 @@ class HybridExample(TimeDepModule):
         )
         out = HybridExample.Output()
         return state_out, out
+
+
+class InputIntegrator(TimeDepModule):
+    """Integrate the input over time and report the input each call received"""
+
+    @chex.dataclass
+    class Config:
+        pass
+
+    @chex.dataclass
+    class State:
+        x: float  # Continuous-time state variable, the time integral of the input
+
+    @chex.dataclass
+    class Inputs:
+        u: float
+
+    @chex.dataclass
+    class Output:
+        u_seen: float
+
+    def __call__(
+        self, state: "InputIntegrator.State", inputs: "InputIntegrator.Inputs"
+    ) -> tuple["InputIntegrator.State", "InputIntegrator.Output"]:
+        state_dot = InputIntegrator.State(x=inputs.u)
+        out = InputIntegrator.Output(u_seen=inputs.u)
+        return state_dot, out
+
+
+class InputEcho(TimeDepModule):
+    """Output the input of each call and carry it as the state of the next call"""
+
+    @chex.dataclass
+    class Config:
+        pass
+
+    @chex.dataclass
+    class State:
+        previous_input: float = discrete_time_field()  # Discrete-time state variable, the input of the call before
+
+    @chex.dataclass
+    class Inputs:
+        u: float
+
+    @chex.dataclass
+    class Output:
+        echo: float
+
+    def __call__(self, state: "InputEcho.State", inputs: "InputEcho.Inputs") -> tuple["InputEcho.State", "InputEcho.Output"]:
+        state_next = InputEcho.State(previous_input=inputs.u)
+        out = InputEcho.Output(echo=inputs.u)
+        return state_next, out

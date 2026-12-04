@@ -17,7 +17,7 @@ from popsim import TimeDepModule, config
 from popsim.array_utils import min_greater_than_thresh
 from popsim.field_labels import partition_discrete_cont, partition_save_no_save
 from popsim.input_utils import input_specs_to_paths
-from popsim.interp import InterpType, resolve_paths
+from popsim.interp import InterpType, ZeroOrderHold, resolve_paths
 from popsim.modules.prng import PRNGModule
 from popsim.sim_utils import (
     CombinatorialCases,  # . Import is used to allow the user to import this function from this module.
@@ -209,7 +209,7 @@ def _diffrax_simulate(
     """Function for simulating a single case using diffrax. Default solver is Tsit5.
 
     Raises:
-        ValueError: if the state holds a discrete field.
+        ValueError: if the state holds a discrete field, or an input is a zero-order hold.
     """
     # Diffrax integrates every state leaf, and a module returns the next value of a discrete field, not a derivative.
     # Which fields are discrete is part of the state structure, so this raises while tracing.
@@ -221,6 +221,16 @@ def _diffrax_simulate(
             "State must be completely continuous when using Diffrax for the simulation, "
             f"but these state fields are discrete: {discrete_field_names}. "
             "Use StepperType.SIMPLE_EULER, or StepperType.DISCRETE for a module that returns its whole next state."
+        )
+
+    # A diffrax solver picks the times of its steps, which sit a rounding error off the sample times of the inputs,
+    # and a hold evaluated just below a sample time returns the sample before for the whole step.
+    held_inputs = get_instances_from_tree_leaves(sim_input.inputs, ZeroOrderHold)
+    if held_inputs:
+        raise ValueError(
+            "Inputs must be continuous in time when using Diffrax for the simulation, "
+            f"but {len(held_inputs)} of them are zero-order holds. "
+            "Pick a different InterpType for Diffrax, or a different StepperType for ZERO_ORDER_HOLD."
         )
 
     if solver is None:

@@ -3,17 +3,20 @@ import typing
 import chex
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 import xarray as xr
 from jaxtyping import Array
 
 from popsim import TimeDepModule, discrete_time_field, simulate
 from popsim.input_utils import input_specs_to_paths
-from popsim.interp import InterpType
+from popsim.interp import InterpType, interp
 from popsim.ml.utils import pad_time_with_epsilon
-from popsim.modules.module_examples import DiscreteTimeExample, ExampleDisruptedState, HybridExample
+from popsim.modules.module_examples import DiscreteTimeExample, ExampleDisruptedState, HybridExample, InputEcho, InputIntegrator
 from popsim.sim_utils import make_time_base
 from popsim.simulate import SimInput, StepperType, _simple_euler_simulate, _simple_euler_simulate_uniform_timestep
+from popsim.tests.figures import save_dark_figure
+from popsim.tests.input_alignment import alignment_time_and_input, forward_euler_sum, input_alignment_figure
 from popsim.tree_util import tree_transpose
 from popsim.xarray_utils import DEFAULT_SIM_DIM_NAME, solution_to_xarray, time_and_pytree_to_xarray
 
@@ -509,3 +512,113 @@ def test_discrete_field_of_substate_in_dict_carried_not_integrated():
 
     with pytest.raises(ValueError, match=r"completely continuous.*rising.*sign"):
         simulate.simulate(HybridPair(), sim_input, stepper_type=StepperType.DIFFRAX_TSIT5, return_xarray=False)
+
+
+class TestInputTimeAlignment:
+    """Check that the module call at time[i] receives the input sample i, through the paths simulate builds from the user inputs"""
+
+    @pytest.mark.parametrize(
+        "stepper_type, uniform_time, interp_type",
+        [
+            (StepperType.SIMPLE_EULER, False, InterpType.ZERO_ORDER_HOLD),
+            (StepperType.SIMPLE_EULER, False, InterpType.LINEAR),
+            (StepperType.SIMPLE_EULER_UNIFORM, True, InterpType.ZERO_ORDER_HOLD),
+            (StepperType.SIMPLE_EULER_UNIFORM, True, InterpType.LINEAR),
+            (StepperType.DISCRETE, False, InterpType.ZERO_ORDER_HOLD),
+            (StepperType.DISCRETE, False, InterpType.LINEAR),
+            (StepperType.DIFFRAX_EULER, True, InterpType.LINEAR),
+        ],
+    )
+    def test_module_receives_input_sample_of_each_step(self, stepper_type, uniform_time, interp_type):
+        time, input_samples = alignment_time_and_input(uniform_time)
+        input_path = interp(time, jnp.asarray(input_samples), interp_type)
+        initial_state = InputIntegrator.State(x=jnp.asarray(0.5))
+        inputs = InputIntegrator.Inputs(u=input_path)
+        sim_input = SimInput(time=time, initial_state=initial_state, inputs=inputs)
+        ds = simulate.simulate(InputIntegrator(), sim_input, interp_type=interp_type, stepper_type=stepper_type)
+        if interp_type == InterpType.ZERO_ORDER_HOLD:
+            np.testing.assert_array_equal(ds["output.u_seen"].values, input_samples)
+            np.testing.assert_array_equal(ds["inputs.u"].values, input_samples)
+        else:
+            # A linear path reaches the sample at its time up to the rounding of the interpolation
+            np.testing.assert_allclose(ds["output.u_seen"].values, input_samples, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(ds["inputs.u"].values, input_samples, rtol=1e-12, atol=1e-12)
+
+    @pytest.mark.parametrize(
+        "stepper_type, uniform_time, interp_type",
+        [
+            (StepperType.SIMPLE_EULER, False, InterpType.ZERO_ORDER_HOLD),
+            (StepperType.SIMPLE_EULER, False, InterpType.LINEAR),
+            (StepperType.SIMPLE_EULER_UNIFORM, True, InterpType.ZERO_ORDER_HOLD),
+            (StepperType.DIFFRAX_EULER, True, InterpType.LINEAR),
+        ],
+    )
+    def test_integrator_state_matches_forward_euler_sum(self, stepper_type, uniform_time, interp_type, output_dir):
+        """x[n] = x[0] + sum over i < n of (time[i+1] - time[i]) u[i], the sum a one-sample shift of the input changes"""
+        time, input_samples = alignment_time_and_input(uniform_time)
+        state_initial = 0.5
+        input_path = interp(time, jnp.asarray(input_samples), interp_type)
+        initial_state = InputIntegrator.State(x=jnp.asarray(state_initial))
+        inputs = InputIntegrator.Inputs(u=input_path)
+        sim_input = SimInput(time=time, initial_state=initial_state, inputs=inputs)
+        ds = simulate.simulate(InputIntegrator(), sim_input, interp_type=interp_type, stepper_type=stepper_type)
+        state = ds["state.x"].values
+        state_expected = forward_euler_sum(time, input_samples, state_initial)
+        np.testing.assert_allclose(state, state_expected, rtol=1e-10, atol=1e-10)
+
+        # The state an input one sample late leads to is far from it, so the comparison above tells the two apart
+        input_one_sample_late = np.concatenate([input_samples[:1], input_samples[:-1]])
+        state_input_late = forward_euler_sum(time, input_one_sample_late, state_initial)
+        assert np.max(np.abs(state_input_late - state_expected)) > 0.1
+
+        fig = input_alignment_figure(
+            time,
+            input_samples,
+            ds["output.u_seen"].values,
+            title=f"simulate, {stepper_type.name}, {interp_type.name} inputs: integrator dx/dt = u",
+            input_held=interp_type == InterpType.ZERO_ORDER_HOLD,
+            state=state,
+            state_expected=state_expected,
+            state_expected_label="forward Euler sum of the input given",
+            state_contrast=state_input_late,
+            state_contrast_label="forward Euler sum of the input one sample late",
+        )
+        save_dark_figure(fig, output_dir / f"integrator_{stepper_type.name}_{interp_type.name}.png")
+
+    @pytest.mark.parametrize("stepper_type", [StepperType.DIFFRAX_EULER, StepperType.DIFFRAX_TSIT5, StepperType.DIFFRAX_DOPRI5])
+    def test_diffrax_stepper_refuses_held_inputs(self, stepper_type):
+        """A diffrax solver picks the times of its steps, and a hold hands a step that starts just below a sample time the sample before"""
+        time, input_samples = alignment_time_and_input(uniform_time=True)
+        input_path = interp(time, jnp.asarray(input_samples), InterpType.ZERO_ORDER_HOLD)
+        initial_state = InputIntegrator.State(x=jnp.asarray(0.5))
+        inputs = InputIntegrator.Inputs(u=input_path)
+        sim_input = SimInput(time=time, initial_state=initial_state, inputs=inputs)
+        with pytest.raises(ValueError, match="continuous in time"):
+            simulate.simulate(InputIntegrator(), sim_input, interp_type=InterpType.ZERO_ORDER_HOLD, stepper_type=stepper_type)
+
+    @pytest.mark.parametrize("stepper_type", [StepperType.DISCRETE, StepperType.SIMPLE_EULER])
+    def test_discrete_module_echoes_input_of_each_step(self, stepper_type, output_dir):
+        """A module that outputs its input returns sample i at time[i], and carries it into the state of the next step"""
+        time, input_samples = alignment_time_and_input(uniform_time=False)
+        state_initial = -3.0
+        input_path = interp(time, jnp.asarray(input_samples), InterpType.ZERO_ORDER_HOLD)
+        initial_state = InputEcho.State(previous_input=jnp.asarray(state_initial))
+        inputs = InputEcho.Inputs(u=input_path)
+        sim_input = SimInput(time=time, initial_state=initial_state, inputs=inputs)
+        ds = simulate.simulate(InputEcho(), sim_input, interp_type=InterpType.ZERO_ORDER_HOLD, stepper_type=stepper_type)
+        echo = ds["output.echo"].values
+        previous_input = ds["state.previous_input"].values
+        np.testing.assert_array_equal(echo, input_samples)
+        previous_input_expected = np.concatenate([[state_initial], input_samples[:-1]])
+        np.testing.assert_array_equal(previous_input, previous_input_expected)
+
+        fig = input_alignment_figure(
+            time,
+            input_samples,
+            echo,
+            title=f"simulate, {stepper_type.name}: module that outputs its input",
+            state=previous_input,
+            state_expected=previous_input_expected,
+            state_expected_label="input of the step before (the carried state)",
+        )
+        save_dark_figure(fig, output_dir / f"echo_{stepper_type.name}.png")
