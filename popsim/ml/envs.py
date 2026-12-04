@@ -3,10 +3,12 @@ from abc import abstractmethod
 import chex
 import diffrax
 import equinox as eqx
+import jax
 import xarray as xr
 from jaxtyping import Array, ArrayLike, PyTree
 
 from popsim import TimeDepModule, interp
+from popsim.array_utils import forward_fill_nans
 from popsim.sim_utils import SimInput
 from popsim.simulate import StepperType, _diffrax_simulate, _discrete_simulate, _simple_euler_simulate
 
@@ -25,6 +27,10 @@ class ModuleEvalEnvInput:
 @eqx.filter_jit
 def call_module_eval_env(env: "ModuleEvalEnv", env_input: ModuleEvalEnvInput, max_step_mult: int = 10) -> diffrax.Solution:
     """Run a ModuleEvalEnv with the given input. This handles state initialization and interpolation of time-dependent inputs.
+
+    The output at time[i] is computed from the input sample i, and a NaN input takes the last sample before it.
+    The simple Euler and discrete steppers call the module only at the sample times, with the sample of each time.
+    The diffrax steppers pick the times of their steps and stages, so their inputs are interpolated linearly between the samples.
 
     Args:
         env (ModuleEvalEnv): the environment to run.
@@ -50,7 +56,14 @@ def call_module_eval_env(env: "ModuleEvalEnv", env_input: ModuleEvalEnvInput, ma
 
     time = env_input.time
 
-    inputs_interped = interp.interp(time, inputs, interp.InterpType.RECTILINEAR)
+    if env.stepper in (StepperType.SIMPLE_EULER, StepperType.DISCRETE):
+        # These steppers call the module at the sample times themselves, where the hold returns the sample of that time
+        inputs_interped = interp.interp(time, inputs, interp.InterpType.ZERO_ORDER_HOLD)
+    else:
+        # A diffrax solver picks the times of its steps, which can sit arbitrarily between the sample times
+        # Its inputs must be continuous, so we forward fill the NaNs of the data and interpolate linearly between the samples
+        inputs_filled = jax.tree.map(forward_fill_nans, inputs)
+        inputs_interped = interp.interp(time, inputs_filled, interp.InterpType.LINEAR)
 
     sim_input = SimInput(
         time=time,

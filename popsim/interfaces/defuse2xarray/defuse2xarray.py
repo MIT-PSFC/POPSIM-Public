@@ -36,19 +36,22 @@ def _interpolate_signal(da_orig: xr.DataArray, timebase_new: np.ndarray, time_di
             data_orig = data_orig[:-1]
             time_orig = time_orig[:-1]
 
-        # Rectilinear interpolation
+        # Each sample is held until the time of the next one
         if data_orig.ndim == 1:
             # 1D data, straightforward interpolation
-            interpolator = interp(time_orig, data_orig, interp_type=InterpType.RECTILINEAR)
+            interpolator = interp(time_orig, data_orig, interp_type=InterpType.ZERO_ORDER_HOLD)
             data_new = np.array(interpolator.evaluate(timebase_new))
         elif data_orig.ndim == 2:
             # 2D data, convert to PyTree format for vectorized interpolation and stack at end
             data_dict = {f"rho_{i}": data_orig[:, i] for i in range(data_orig.shape[1])}
-            interpolator = interp(time_orig, data_dict, interp_type=InterpType.RECTILINEAR)
+            interpolator = interp(time_orig, data_dict, interp_type=InterpType.ZERO_ORDER_HOLD)
             data_dict_new = interpolator.evaluate(timebase_new)
             data_new = np.stack([np.array(data_dict_new[f"rho_{i}"]) for i in range(data_orig.shape[1])], axis=1)
         else:
             raise ValueError(f"Unsupported data dimensionality: {data_orig.ndim}")
+        # A signal that ends before the new timebase has no data after its last sample
+        is_after_signal = timebase_new > time_orig[-1]
+        data_new[is_after_signal] = np.nan
     else:
         # Case 2: Malformed time coordinate, handle based on signal
         loguru.logger.debug(f"Non-monotonic time coordinate detected for {signal}")
@@ -95,7 +98,8 @@ def h5_to_xarray(
     time_coord: str = "time",
     episode_dim: str = "shot",
 ) -> xr.Dataset:
-    """Convert DEFUSE h5 file to xarray Dataset with requested signals. Uses rectilinear interpolation to put every signal on a uniform timebase
+    """Convert DEFUSE h5 file to xarray Dataset with requested signals.
+    Every signal is put on a uniform timebase, each sample held until the time of the next one.
 
     Args:
         h5_path (str): Path to the DEFUSE h5 file.
