@@ -11,6 +11,7 @@ from popsim.ml._types import TrainingMetadata
 from popsim.ml.dataloading import (
     DEFAULT_HISTORY_DIM,
     DEFAULT_SAMPLE_DIM,
+    HISTORY_VALID_VAR,
     XarrayPreppedDataset,
     make_dataloaders,
     make_standard_dataloaders,
@@ -1271,21 +1272,25 @@ def _history_dataset() -> xr.Dataset:
     )
 
 
-def _reference_history(series: np.ndarray, start: int, history_length: int) -> tuple[np.ndarray, int]:
-    """History of a sample that starts at a step of a 1D series, step by step, and how many of its values were backfilled.
+def _reference_history(series: np.ndarray, start: int, history_length: int) -> tuple[np.ndarray, int, np.ndarray]:
+    """History of a sample that starts at a step of a 1D series, step by step, how many of its values were backfilled,
+    and which of its rows are steps of the series that hold a value.
 
     A step before the first step of the series is that first step, and a NaN step takes the next later step that is not NaN.
     """
     history = []
     num_backfilled = 0
+    rows_valid = []
     for steps_back in range(history_length, 0, -1):
         step = max(start - steps_back, 0)
+        row_holds_value = bool(np.isfinite(series[step]))
+        rows_valid.append(start - steps_back >= 0 and row_holds_value)
         if np.isnan(series[step]):
             num_backfilled += 1
         while np.isnan(series[step]):
             step += 1
         history.append(series[step])
-    return np.array(history), num_backfilled
+    return np.array(history), num_backfilled, np.array(rows_valid)
 
 
 @pytest.mark.parametrize("segment_length, segment_overlap", [(4, 2), (4, 1), (4, 0), (5, 3), (None, 0)])
@@ -1338,13 +1343,16 @@ def test_time_dep_dl_history_matches_raw_series(segment_length, segment_overlap,
         (steps_of_first_x,) = np.nonzero(series_x == first_x)
         start = int(steps_of_first_x[0])
 
-        history_x_expected, num_backfilled_x = _reference_history(series_x, start, history_length)
+        history_x_expected, num_backfilled_x, rows_valid_expected = _reference_history(series_x, start, history_length)
         np.testing.assert_array_equal(sample_ds["x_history"].values[sample_idx], history_x_expected)
         num_backfilled_total += num_backfilled_x
         for rho_idx in range(HISTORY_RHO_OFFSETS.size):
-            history_prof_expected, num_backfilled_prof = _reference_history(series_prof[:, rho_idx], start, history_length)
+            history_prof_expected, num_backfilled_prof, rows_valid_prof = _reference_history(series_prof[:, rho_idx], start, history_length)
             np.testing.assert_array_equal(sample_ds["prof_history"].values[sample_idx, :, rho_idx], history_prof_expected)
             num_backfilled_total += num_backfilled_prof
+            rows_valid_expected = rows_valid_expected & rows_valid_prof
+        # A row is valid when it is a step of the shot and every history variable holds a value there
+        np.testing.assert_array_equal(sample_ds[HISTORY_VALID_VAR].values[sample_idx], rows_valid_expected)
         num_mid_shot_samples += int(start >= history_length)
 
     if segment_length is None:
@@ -1358,12 +1366,118 @@ def test_time_dep_dl_history_matches_raw_series(segment_length, segment_overlap,
 
     # The histories reach the state initialization whole, beside the first step of the state_init_vars
     assert dl.metadata.time_dep_metadata.state_init_vars == ["x"]
-    assert dl.metadata.time_dep_metadata.history_vars == ["x_history", "prof_history", "x_channel_history"]
+    assert dl.metadata.time_dep_metadata.history_vars == ["x_history", "prof_history", "x_channel_history", HISTORY_VALID_VAR]
     batch = next(iter(dl))
     env_input, _ = batch.get_inputs_and_targets()
     assert env_input.initial_state["x"].shape == (num_samples,)
     np.testing.assert_array_equal(env_input.initial_state["x_history"], sample_ds["x_history"].values)
     np.testing.assert_array_equal(env_input.initial_state["prof_history"], sample_ds["prof_history"].values)
+
+
+def test_time_dep_dl_history_valid_marks_steps_of_shot_holding_values():
+    """history_valid is True on the history rows that are steps of the shot where every history variable held a value.
+
+    It is False on the repeats of the first step before the shot start,
+    and on the rows where a NaN was backfilled in any history variable.
+    """
+    ds = _history_dataset()
+    loader_kwargs = dict(
+        time_coord="time",
+        episode_coord="shot",
+        state_init_vars=["x"],
+        input_vars=["x"],
+        target_vars=["prof"],
+        shuffle=False,
+        nan_handling="drop_segment",
+        history_vars=["x", "prof"],
+        history_length=3,
+    )
+    dl = make_time_dep_dataloader(ds, segment_length=4, segment_overlap=2, **loader_kwargs)
+    da_history_valid = dl.ds[HISTORY_VALID_VAR]
+    assert da_history_valid.dims == (DEFAULT_SAMPLE_DIM, DEFAULT_HISTORY_DIM)
+    assert da_history_valid.dtype == bool
+
+    # x = 1000 * shot + step, so the first value of a sample names its shot and the step it starts at
+    first_x = dl.ds["x"].values[:, 0]
+    sample_names = first_x.astype(int).tolist()
+    sample_valid_rows = da_history_valid.values.tolist()
+    named_valid_rows = zip(sample_names, sample_valid_rows, strict=True)
+    valid_rows_by_sample = dict(named_valid_rows)
+    valid_rows_expected = {
+        # At the start of a shot every row repeats the first step, shot 3001 starts at step 2 after its leading NaN steps
+        1001000: [False, False, False],
+        3001002: [False, False, False],
+        # 2 steps into a shot the last 2 rows are steps of the shot
+        1001002: [False, True, True],
+        # Deep in a shot every row is a step of the shot
+        1001008: [True, True, True],
+        3001014: [True, True, True],
+        # The NaN gap at steps 9 and 10 of shot 3001 is the first 2 rows of the sample that starts at step 12
+        3001012: [False, False, True],
+        # Step 6 of shot 2001 is NaN at one rho point of prof alone, and one missing variable makes the row invalid
+        2001008: [True, False, True],
+    }
+    for sample_name, valid_rows in valid_rows_expected.items():
+        assert valid_rows_by_sample[sample_name] == valid_rows
+
+    # The mask reaches the state initialization as a bool, beside the histories
+    batch = next(iter(dl))
+    env_input, _ = batch.get_inputs_and_targets()
+    history_valid_state = env_input.initial_state[HISTORY_VALID_VAR]
+    assert history_valid_state.dtype == bool
+    np.testing.assert_array_equal(history_valid_state, da_history_valid.values)
+
+    # A whole shot as the sample has no step before it
+    dl_whole_shots = make_time_dep_dataloader(ds, segment_length=None, **loader_kwargs)
+    assert dl_whole_shots.ds.sizes[DEFAULT_SAMPLE_DIM] >= 1
+    assert not dl_whole_shots.ds[HISTORY_VALID_VAR].values.any()
+
+
+def test_time_dep_dl_drop_segment_keeps_gap_shared_by_every_shot():
+    """Check that a NaN gap at the same steps of every shot stays in the time axis under drop_segment.
+
+    The samples that reach into the gap are dropped and no sample steps across it,
+    and the history of the sample after the gap is filled over it and marked invalid there.
+    """
+    num_shots = 2
+    num_times = 20
+    steps = np.arange(num_times, dtype=float)
+    shot_offsets = 100.0 * np.arange(num_shots)
+    x = steps[None, :] + shot_offsets[:, None]
+    x[:, [9, 10]] = np.nan
+    time = np.tile(1e-3 * steps, (num_shots, 1))
+    shots = np.arange(num_shots)
+    ds = xr.Dataset({"x": (("shot", "time_idx"), x)}, coords={"shot": shots, "time": (("shot", "time_idx"), time)})
+    dl = make_time_dep_dataloader(
+        ds,
+        time_coord="time",
+        episode_coord="shot",
+        state_init_vars=["x"],
+        input_vars=["x"],
+        target_vars=["x"],
+        convert_xr_to_jnp=False,
+        segment_length=4,
+        shuffle=False,
+        nan_handling="drop_segment",
+        history_vars=["x"],
+        history_length=3,
+    )
+    # The window over steps 8 to 11 holds the gap, every other window of 4 steps is a sample
+    sample_shot_offsets = shot_offsets[dl.ds["shot"].values]
+    first_steps = dl.ds["x"].values[:, 0] - sample_shot_offsets
+    first_steps_expected = np.repeat([0.0, 4.0, 12.0, 16.0], num_shots)
+    np.testing.assert_array_equal(first_steps, first_steps_expected)
+    time_steps = np.diff(dl.ds["time"].values, axis=1)
+    np.testing.assert_allclose(time_steps, 1e-3, rtol=1e-9)
+
+    # The history of the sample that starts at step 12 is steps 9 to 11, of which 9 and 10 take the value of step 11
+    mask_after_gap = first_steps == 12.0
+    history_after_gap = dl.ds["x_history"].values[mask_after_gap] - shot_offsets[:, None]
+    history_expected = np.full((num_shots, 3), 11.0)
+    np.testing.assert_array_equal(history_after_gap, history_expected)
+    valid_after_gap = dl.ds[HISTORY_VALID_VAR].values[mask_after_gap]
+    valid_expected = np.tile([False, False, True], (num_shots, 1))
+    np.testing.assert_array_equal(valid_after_gap, valid_expected)
 
 
 class _DelayEvalEnv(envs.ModuleEvalEnv):

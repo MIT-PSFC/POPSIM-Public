@@ -19,6 +19,9 @@ from popsim.ml.utils import pad_time_with_epsilon_xr
 DEFAULT_SAMPLE_DIM = "sample"
 DEFAULT_HISTORY_DIM = "history"
 HISTORY_VAR_SUFFIX = "_history"
+# Bool on (sample, history) beside the history variables,
+# True on the rows that are steps of the episode where every history variable held a value
+HISTORY_VALID_VAR = "history_valid"
 # Level of the sample index that xbatcher numbers the segments of an episode with, in time order
 SEGMENT_INDEX_LEVEL = "input_batch"
 PRNG_KEY_VAR = "prng_key"
@@ -388,6 +391,27 @@ def _drop_nan_and_repad(ds_orig, time_var_dim, how, subset):
         return ds_cleaned
 
 
+def _without_trailing_nan_slices(ds: xr.Dataset, time_dim: str, subset: typing.Iterable[str]) -> xr.Dataset:
+    """Cut the time dimension after the last slice where any of the subset variables holds a value in any episode.
+
+    The slices after it are padding.
+    A slice before it that is NaN in every episode is a gap in time and stays a step,
+    so no sample holds steps from both sides of it.
+    """
+    mask_slice_valued = np.zeros(ds.sizes[time_dim], dtype=bool)
+    for name in subset:
+        da = ds[name]
+        if time_dim not in da.dims:
+            continue
+        other_dims = [dim for dim in da.dims if dim != time_dim]
+        da_valued = da.notnull()
+        da_slice_valued = da_valued.any(other_dims)
+        mask_slice_valued |= da_slice_valued.values
+    mask_trailing_nan = contiguous_true_end_of_axis_mask(~mask_slice_valued, axis=0)
+    n_slices_kept = mask_slice_valued.size - int(mask_trailing_nan.sum())
+    return ds.isel({time_dim: slice(0, n_slices_kept)})
+
+
 def _padded_for_last_window(ds: xr.Dataset, time_dim: str, segment_length: int, segment_stride: int) -> xr.Dataset:
     """Pad the end of the time dimension with NaN so that a whole window starts at every stride up to the last time step.
 
@@ -507,11 +531,89 @@ def _checked_history_vars(ds: xr.Dataset, history_vars: list[str] | None, histor
     history_vars_untrained = sorted(set(history_vars) - training_vars)
     if history_vars_untrained:
         raise ValueError(f"history_vars must be among the input, target, state_init, and extra vars. Got {history_vars_untrained}.")
-    history_names_taken = sorted({f"{history_var}{HISTORY_VAR_SUFFIX}" for history_var in history_vars} & set(ds.variables))
+    history_names = {f"{history_var}{HISTORY_VAR_SUFFIX}" for history_var in history_vars} | {HISTORY_VALID_VAR}
+    dataset_names = set(ds.variables)
+    history_names_taken = sorted(history_names & dataset_names)
     if history_names_taken or DEFAULT_HISTORY_DIM in ds.dims:
         raise ValueError(f"The dataset already holds the history variables {history_names_taken} or the dimension {DEFAULT_HISTORY_DIM}.")
     history_vars_unique = dict.fromkeys(history_vars)
     return list(history_vars_unique)
+
+
+def sample_history_variables(
+    ds_episodes: xr.Dataset,
+    history_vars: list[str],
+    history_length: int,
+    episode_dim: str,
+    time_dim: str,
+    sample_episode_positions: np.ndarray,
+    sample_start_positions: np.ndarray,
+    squeezed_dims: typing.Sequence[str] = (),
+) -> dict[str, tuple[tuple[str, ...], np.ndarray]]:
+    """History of samples that start at given time positions of their episodes: the history_length time steps before each start.
+
+    Each history variable "<var>_history" has dims (sample, history, *other dims of var), most recent step last.
+    Before the first time step of the episode the history repeats that first step.
+    A NaN in the history takes the next later value that is not NaN, at the latest the first step of the sample.
+    HISTORY_VALID_VAR has dims (sample, history) and is True on the rows that are neither of those:
+    a step of the episode where every history variable held a value.
+
+    Args:
+        ds_episodes (xr.Dataset): The episodes the samples start in, on (episode_dim, time_dim, ...)
+        history_vars (list[str]): Names of the variables to return the history of
+        history_length (int): Number of time steps in the history
+        episode_dim (str): Name of the episode dimension of ds_episodes
+        time_dim (str): Name of the time dimension of ds_episodes
+        sample_episode_positions (np.ndarray): Position of the episode of every sample along episode_dim
+        sample_start_positions (np.ndarray): Position of the first step of every sample along time_dim.
+            No history variable may hold a NaN at that step, or the backfill leaves a NaN in the history.
+        squeezed_dims (Sequence[str], optional): Dimensions of size 1 to squeeze out of the history, defaults to ()
+
+    Returns:
+        dict[str, tuple[tuple[str, ...], np.ndarray]]: Dims and values of every history variable and of HISTORY_VALID_VAR, by name.
+            Empty without history_vars.
+    """
+    if not history_vars:
+        return {}
+    history_vars_without_time = [v for v in history_vars if not {episode_dim, time_dim} <= set(ds_episodes[v].dims)]
+    if history_vars_without_time:
+        raise ValueError(f"history_vars must vary over the episodes and over time. Got {history_vars_without_time}.")
+    # A negative position would index from the end without an error
+    n_episodes, n_times = ds_episodes.sizes[episode_dim], ds_episodes.sizes[time_dim]
+    mask_episode_outside = (sample_episode_positions < 0) | (sample_episode_positions >= n_episodes)
+    mask_start_outside = (sample_start_positions < 0) | (sample_start_positions >= n_times)
+    if mask_episode_outside.any() or mask_start_outside.any():
+        raise ValueError(
+            f"{int(mask_episode_outside.sum())} samples are in no episode of the {n_episodes} "
+            f"and {int(mask_start_outside.sum())} start outside the {n_times} time steps."
+        )
+
+    # One more step than the history, the first step of the sample, which holds no NaN and so ends every backfill
+    window_offsets = np.arange(-history_length, 1)
+    window_positions_unclipped = sample_start_positions[:, None] + window_offsets[None, :]
+    mask_in_episode = window_positions_unclipped[:, :-1] >= 0
+    window_positions = np.maximum(window_positions_unclipped, 0)
+
+    history_variables = {}
+    mask_measured = np.ones_like(mask_in_episode)
+    for history_var in history_vars:
+        da_episodes = ds_episodes[history_var].transpose(episode_dim, time_dim, ...)
+        episode_values = da_episodes.values
+        window_values = episode_values[sample_episode_positions[:, None], window_positions]
+        mask_nan = np.isnan(window_values[:, :-1])
+        other_axes = tuple(range(2, mask_nan.ndim))
+        mask_nan_row = mask_nan.any(axis=other_axes)
+        mask_measured &= ~mask_nan_row
+        window_values = _backfilled_along_axis(window_values, axis=1)
+        history_values = window_values[:, :-1]
+        other_dims = da_episodes.dims[2:]
+        da_history = xr.DataArray(history_values, dims=(DEFAULT_SAMPLE_DIM, DEFAULT_HISTORY_DIM, *other_dims))
+        other_dims_squeezed = [dim for dim in other_dims if dim in squeezed_dims]
+        da_history = da_history.squeeze(other_dims_squeezed)
+        history_variables[f"{history_var}{HISTORY_VAR_SUFFIX}"] = (da_history.dims, da_history.values)
+    history_valid = mask_in_episode & mask_measured
+    history_variables[HISTORY_VALID_VAR] = ((DEFAULT_SAMPLE_DIM, DEFAULT_HISTORY_DIM), history_valid)
+    return history_variables
 
 
 def _sample_history(
@@ -527,10 +629,8 @@ def _sample_history(
     """Attach to every sample the past of its episode: the history_length time steps before the first step of the sample.
     TODO(ZanderKeith): Make a notebook on why this is necessary for time-dependent module training
 
-    Each history variable "<var>_history" has dims (sample, history, *other dims of var), most recent step last.
     Sample k of an episode starts at time position k * segment_stride of ds_episodes, so the positions are exact.
-    Before the first time step of the episode the history repeats that first step.
-    A NaN in the history takes the next later value that is not NaN, at the latest the first step of the sample.
+    The variables are those of sample_history_variables.
 
     Args:
         ds_episodes (xr.Dataset): The episodes the samples were segmented from, on (episode_dim, time_dim, ...).
@@ -547,33 +647,21 @@ def _sample_history(
     """
     if not history_vars:
         return sample_ds
-    history_vars_without_time = [v for v in history_vars if not {episode_dim, time_dim} <= set(ds_episodes[v].dims)]
-    if history_vars_without_time:
-        raise ValueError(f"history_vars must vary over the episodes and over time. Got {history_vars_without_time}.")
-
     episode_index = ds_episodes.get_index(episode_dim)
     sample_episode_labels = sample_ds[episode_dim].values
     sample_episode_positions = episode_index.get_indexer(sample_episode_labels)
     sample_segment_idxs = sample_ds[SEGMENT_INDEX_LEVEL].values
     sample_start_positions = sample_segment_idxs * segment_stride
-
-    # One more step than the history, the first step of the sample, which holds no NaN and so ends every backfill
-    window_offsets = np.arange(-history_length, 1)
-    window_positions = sample_start_positions[:, None] + window_offsets[None, :]
-    window_positions = np.maximum(window_positions, 0)
-
-    history_variables = {}
-    for history_var in history_vars:
-        da_episodes = ds_episodes[history_var].transpose(episode_dim, time_dim, ...)
-        episode_values = da_episodes.values
-        window_values = episode_values[sample_episode_positions[:, None], window_positions]
-        window_values = _backfilled_along_axis(window_values, axis=1)
-        history_values = window_values[:, :-1]
-        other_dims = da_episodes.dims[2:]
-        da_history = xr.DataArray(history_values, dims=(DEFAULT_SAMPLE_DIM, DEFAULT_HISTORY_DIM, *other_dims))
-        other_dims_squeezed = [dim for dim in other_dims if dim in squeezed_dims]
-        da_history = da_history.squeeze(other_dims_squeezed)
-        history_variables[f"{history_var}{HISTORY_VAR_SUFFIX}"] = (da_history.dims, da_history.values)
+    history_variables = sample_history_variables(
+        ds_episodes=ds_episodes,
+        history_vars=history_vars,
+        history_length=history_length,
+        episode_dim=episode_dim,
+        time_dim=time_dim,
+        sample_episode_positions=sample_episode_positions,
+        sample_start_positions=sample_start_positions,
+        squeezed_dims=squeezed_dims,
+    )
     return sample_ds.assign(history_variables)
 
 
@@ -936,6 +1024,8 @@ def make_time_dep_dataloader(
         - A sample that starts mid-episode gets the steps of the episode before it, whatever the segment length and overlap.
         - Before the first time step of the episode the history repeats that first step, so a sample at the start of an episode gets it `history_length` times.
         - A NaN in the past (a gap kept by "drop_segment") takes the next later value that is not NaN. The history never holds a NaN.
+        - The bool variable "history_valid" on (sample, history) goes with them: True on the rows that are steps of the episode
+        where every history variable held a value, False on the repeats of the first step and on the filled NaN rows.
         - Time slices dropped by "drop_slice_any" or "drop_slice_all" are not steps, in the history as in the samples.
 
     Args:
@@ -983,6 +1073,8 @@ def make_time_dep_dataloader(
     ds = ds[training_vars]
     history_vars = _checked_history_vars(ds, history_vars, history_length, training_vars)
     history_var_names = [f"{history_var}{HISTORY_VAR_SUFFIX}" for history_var in history_vars]
+    if history_vars:
+        history_var_names.append(HISTORY_VALID_VAR)
     episode_var_dim, time_var_dim = episode_and_time_dims(ds, episode_coord, time_coord)
 
     # If dataset has 1D time, expand to 2D along the shot dimension.
@@ -991,7 +1083,7 @@ def make_time_dep_dataloader(
 
     if nan_handling in ("drop_slice_all", "drop_slice_any"):
         # "drop_slice_all" drops the time slices where all of the training vars are NaN, and any NaN left raises an error later.
-        # "drop_slice_any" drops the time slices where any of the training vars is NaN.
+        # "drop_slice_any" drops the time slices where any of the training vars are NaN.
         how = "all" if nan_handling == "drop_slice_all" else "any"
         n_interior_slices, n_interior_episodes = _count_interior_dropped_slices(ds, episode_var_dim, time_var_dim, how, training_vars)
         if n_interior_slices > 0:
@@ -1010,9 +1102,8 @@ def make_time_dep_dataloader(
     ds = trim_time_to_not_nan(
         ds, episode_dim=episode_var_dim, time_coord=time_coord, time_dim=time_var_dim, how="any", subset=training_vars
     )
-    # Reduce the size of the dataset if possible by dropping time slices where all training vars are NaN for all episodes.
-    # No data will be affected by this operation, it just reduces the amount of padding needed later.
-    ds = ds.dropna(time_var_dim, how="all", subset=training_vars)
+    # Reduce the size of the dataset by cutting the padding after the last time slice that holds a value in any episode
+    ds = _without_trailing_nan_slices(ds, time_var_dim, training_vars)
 
     # Construct the model_dims dictionary to define the input dimension the model will see.
     # We want the model to see a fixed number of time steps and data from a single episode.
