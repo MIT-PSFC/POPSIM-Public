@@ -1,6 +1,11 @@
 import importlib
 import importlib.util
+import inspect
+import json
+import math
 import os
+from enum import Enum
+from typing import Any
 
 import yaml
 from pydantic import BaseModel, ConfigDict, NonNegativeFloat, PositiveFloat, PositiveInt
@@ -33,11 +38,15 @@ class TrainConfig(BaseModel):
     checkpoint_format: CheckpointFormat = "orbax"  # "orbax" (OCDBT, large or sharded models) or "minimal" (one .npz per checkpoint).
     max_wall_seconds: float | None = None  # Wall-clock budget in s, when exceeded save a checkpoint and stop without the test eval.
 
-    model_config = ConfigDict(frozen=True)  # Make the model immutable after creation.
+    model_config = ConfigDict(frozen=True, extra="forbid")  # Immutable after creation, and an unknown field raises
 
     def model_copy(self, *, update=None, deep=True, **kwargs):
         if not deep:
             raise Warning("Shallow copy of TrainConfig instances are forbidden to prevent side effects from mutable fields.")
+        # pydantic does not validate an update, so the unknown fields the constructor refuses are refused here
+        unknown_fields = sorted(set(update or {}) - set(type(self).model_fields))
+        if unknown_fields:
+            raise ValueError(f"TrainConfig has no field {unknown_fields}, so the update cannot set it.")
         return super().model_copy(update=update, deep=True, **kwargs)
 
     @classmethod
@@ -63,6 +72,76 @@ class TrainConfig(BaseModel):
         config_or_path = load_dict(config_or_path)
         out = cls(**config_or_path)
         return out
+
+
+def _json_key(key: Any) -> str:
+    """String a dict key becomes in JSON"""
+    if isinstance(key, str):
+        return key
+    if key is None or isinstance(key, bool | int | float):
+        return json.dumps(key)
+    return str(key)
+
+
+def _json_form(value: Any) -> Any:
+    """The form a config value has after wandb has stored it as JSON and a run has read it back.
+
+    A dict key becomes a string, a tuple or a set turns into a list, an enum member its name, a class its dotted path,
+    an array its nested lists, a path its string, and a NaN becomes None.
+    """
+    json_value = value
+    if isinstance(value, dict):
+        json_value = {_json_key(key): _json_form(item) for key, item in value.items()}
+    elif isinstance(value, list | tuple | set | frozenset):
+        json_value = [_json_form(item) for item in value]
+    elif isinstance(value, Enum):
+        json_value = value.name
+    elif inspect.isclass(value):
+        json_value = f"{value.__module__}.{value.__qualname__}"
+    elif isinstance(value, os.PathLike):
+        json_value = os.fspath(value)
+    elif hasattr(value, "tolist"):
+        value_listed = value.tolist()
+        json_value = _json_form(value_listed)
+    elif isinstance(value, float) and math.isnan(value):
+        json_value = None
+    return json_value
+
+
+def restore_config_types(reference: Any, values: Any) -> Any:
+    """Config values read back from wandb, with the types of the reference config they were logged from.
+
+    wandb stores a config as JSON, which drops Python types (_json_form).
+    Wherever the value from wandb is the JSON form of the reference, the reference is returned, so an unswept value keeps its type.
+    Every other value is the one from wandb, so a swept value always wins, restored as far as the reference tells its type:
+    a dict key by key, a sequence of the same length element by element, a tuple as a tuple,
+    the name of an enum member as the member, and a whole number swept for a float as a float.
+    A dict key only wandb holds is kept as it is, and a reference key wandb lacks is left out.
+    """
+    reference_json = _json_form(reference)
+    if reference_json == values:
+        return reference
+    if isinstance(reference, dict) and isinstance(values, dict):
+        restored = {}
+        wandb_keys_restored = set()
+        for key, reference_value in reference.items():
+            wandb_key = _json_key(key)
+            if wandb_key not in values:
+                continue
+            restored[key] = restore_config_types(reference_value, values[wandb_key])
+            wandb_keys_restored.add(wandb_key)
+        wandb_only = {wandb_key: wandb_value for wandb_key, wandb_value in values.items() if wandb_key not in wandb_keys_restored}
+        return restored | wandb_only
+    if isinstance(reference, list | tuple) and isinstance(values, list):
+        elements = values
+        if len(reference) == len(values):
+            elements = [restore_config_types(reference_item, item) for reference_item, item in zip(reference, values, strict=True)]
+        return tuple(elements) if isinstance(reference, tuple) else elements
+    if isinstance(reference, Enum) and isinstance(values, str) and values in type(reference).__members__:
+        return type(reference)[values]
+    if isinstance(reference, float) and isinstance(values, int) and not isinstance(values, bool):
+        return float(values)
+    return values
 
 
 def load_dict(config_or_path: str | os.PathLike[str] | dict) -> dict:

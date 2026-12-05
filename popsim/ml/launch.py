@@ -17,7 +17,7 @@ warnings.filterwarnings("ignore", message=".*could not be identified as a tempor
 from popsim.ml import DataLoader, Trainer
 from popsim.ml.grad_clipping import clip_by_running_norm
 from popsim.ml.loggers import NullLogger, WandbLogger
-from popsim.ml.train_config import TrainConfig, load_dict
+from popsim.ml.train_config import TrainConfig, load_dict, restore_config_types
 from popsim.ml.train_run_builder import TrainRunBuilder
 
 
@@ -216,8 +216,11 @@ def _run_train(
         checkpoint_dir = Path(training_config.checkpoint_dir) / run.id if training_config.checkpoint_dir else run.dir
         run.config.update({"checkpoint_dir": str(checkpoint_dir)}, allow_val_change=True)
         logger = WandbLogger(run, run_should_stop)
-        training_config = dict(run.config)
-        training_config = TrainConfig(**training_config)
+        # The run config holds the swept values, and the types wandb drops are restored from the config as it was given
+        config_given = training_config.model_dump()
+        config_wandb = dict(run.config)
+        config_restored = restore_config_types(config_given, config_wandb)
+        training_config = TrainConfig(**config_restored)
     else:
         logger = NullLogger()
 
