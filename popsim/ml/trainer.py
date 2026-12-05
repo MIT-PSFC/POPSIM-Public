@@ -116,12 +116,14 @@ def train_step(
     sample_mask: Array,
     averaged_trainable: PyTree | None = None,
     average_step_size: Array | None = None,
-) -> tuple[TrainableModel, optax.OptState, Array, Array, PyTree | None]:
+) -> tuple[TrainableModel, optax.OptState, Array, Array, PyTree | None, Array, Array | None]:
     """Train the model for one step of SGD on the mean loss over the samples where sample_mask is True.
 
     sample_mask is always a boolean array over the batch, so padded and NaN-retry steps reuse one compilation.
     When averaged_trainable is given, the weight average moves average_step_size of the way to the new trainable leaves.
-    Returns the new model, the new optimizer state, the masked mean loss, the per-sample losses and the new average (None without one).
+    Returns the new model, the new optimizer state, the masked mean loss, the per-sample losses, the new average (None without one),
+    the global norm of the gradient before any clipping,
+    and the factor clip_by_running_norm multiplied the gradient by (None when the optimizer holds none).
     """
     # Partition the model into trainable and static parts.
     trainable, static = partition_fn(model)
@@ -136,9 +138,12 @@ def train_step(
     # Compute the loss value and the gradient of loss w.r.t. the trainable parts of the model.
     loss_and_sample_losses, grads = eqx.filter_value_and_grad(_masked_loss_and_sample_losses, has_aux=True)(trainable)
     loss_value, sample_losses = loss_and_sample_losses
+    grad_norm = optax.tree.norm(grads)
 
     # Line-search optimizers such as lbfgs need a scalar value_fn.
     model_updates, opt_state = optimizer.update(grads, opt_state, trainable, value=loss_value, grad=grads, value_fn=_masked_loss)
+    # The clip_scale field of the clip_by_running_norm state, looked up once when the step is traced
+    clip_scale = optax.tree.get(opt_state, "clip_scale")
 
     # Apply the updates to the trainable part of the model.
     trainable = eqx.apply_updates(trainable, model_updates)
@@ -149,7 +154,7 @@ def train_step(
 
     # Combine the trainable and static parts of the model to get back the whole model.
     new_model = eqx.combine(trainable, static)
-    return new_model, opt_state, loss_value, sample_losses, averaged_trainable
+    return new_model, opt_state, loss_value, sample_losses, averaged_trainable, grad_norm, clip_scale
 
 
 def _retry_step_without_nonfinite_samples(
@@ -163,14 +168,15 @@ def _retry_step_without_nonfinite_samples(
     bad_sample_ids: set,
     verbose: bool,
     average_step_size: Array | None = None,
-) -> tuple[TrainableModel, optax.OptState, Array, PyTree | None] | None:
+) -> tuple[TrainableModel, optax.OptState, Array, PyTree | None, Array, Array | None] | None:
     """Retake a NaN/Inf train step with the samples whose loss is non-finite masked out.
 
     Non-finite samples are overwritten with a finite sample so the backward pass stays finite,
     then masked out so they add no loss or gradient.
     The retry has the same shapes and dtypes, so it reuses the compiled train_step.
     It updates the weight average from train_state's, the one before the failed step.
-    Returns the (model, opt_state, loss_value, averaged_trainable) of the retried step, or None when the step must be skipped.
+    Returns the (model, opt_state, loss_value, averaged_trainable, grad_norm, clip_scale) of the retried step,
+    or None when the step must be skipped.
     The step is skipped when every per-sample loss is finite, since the NaN/Inf then came from the backward pass or optimizer update.
     It is also skipped when no valid sample is finite, or when the retry still produces NaN/Inf.
     """
@@ -230,7 +236,7 @@ def _retry_step_without_nonfinite_samples(
         train_state.averaged_trainable,
         average_step_size,
     )
-    model, opt_state, loss_value, _, averaged_trainable = jax.block_until_ready(step_outputs)
+    model, opt_state, loss_value, _, averaged_trainable, grad_norm, clip_scale = jax.block_until_ready(step_outputs)
     if step_nan_check(model, opt_state, loss_value):
         if verbose:
             loguru.logger.warning(
@@ -239,7 +245,7 @@ def _retry_step_without_nonfinite_samples(
                 epoch,
             )
         return None
-    return model, opt_state, loss_value, averaged_trainable
+    return model, opt_state, loss_value, averaged_trainable, grad_norm, clip_scale
 
 
 def _average_step_size(n_applied_steps: int, average_horizon_steps: int) -> Array:
@@ -263,6 +269,9 @@ def train_epoch(
 ) -> tuple[TrainState, dict[str, typing.Any] | None]:
     """Train the model for one epoch. Returns the new train state and the metrics of the last step.
 
+    The metrics also hold the NaN-recovery counts of the epoch and, over its applied steps,
+    the median and the largest gradient global norm before any clipping.
+    Under clip_by_running_norm they hold the fraction of applied steps it clipped as well.
     average_horizon_steps is given exactly when train_state averages its weights (see _average_step_size).
     """
     if (average_horizon_steps is None) != (train_state.averaged_trainable is None):
@@ -272,6 +281,9 @@ def train_epoch(
     n_masked = 0
     n_skipped = 0
     n_nan_events = 0
+    # Of the applied steps
+    grad_norms: list[float] = []
+    clip_scales: list[float] = []
     bad_sample_ids: set = set()
     for batch in train_dl:
         tstart_prep = time.time()
@@ -304,7 +316,7 @@ def train_epoch(
             train_state.averaged_trainable,
             average_step_size,
         )
-        model, opt_state, loss_value, sample_losses, averaged_trainable = jax.block_until_ready(step_outputs)
+        model, opt_state, loss_value, sample_losses, averaged_trainable, grad_norm, clip_scale = jax.block_until_ready(step_outputs)
 
         if step_nan_check(model, opt_state, loss_value):
             # Retry without the non-finite samples so the rest of the batch still trains,
@@ -325,11 +337,16 @@ def train_epoch(
             if recovered is None:
                 n_skipped += 1
                 continue
-            model, opt_state, loss_value, averaged_trainable = recovered
+            model, opt_state, loss_value, averaged_trainable, grad_norm, clip_scale = recovered
             n_masked += 1
 
         tend_step = time.time()
         n_applied += 1
+        grad_norm_applied = float(grad_norm)
+        grad_norms.append(grad_norm_applied)
+        if clip_scale is not None:
+            clip_scale_applied = float(clip_scale)
+            clip_scales.append(clip_scale_applied)
 
         train_state = TrainState(
             step=train_state.step + 1,
@@ -368,6 +385,15 @@ def train_epoch(
         train_metrics["train/nan_steps_masked"] = n_masked
         train_metrics["train/nan_steps_skipped"] = n_skipped
         train_metrics["train/nan_skip_fraction"] = n_skipped / max(n_total, 1)
+        grad_norm_median = np.median(grad_norms)
+        grad_norm_max = np.max(grad_norms)
+        train_metrics["train/grad_norm_median"] = float(grad_norm_median)
+        train_metrics["train/grad_norm_max"] = float(grad_norm_max)
+        if clip_scales:
+            clip_scales_applied = np.asarray(clip_scales)
+            step_is_clipped = clip_scales_applied < 1
+            clip_fraction = step_is_clipped.mean()
+            train_metrics["train/grad_clip_fraction"] = float(clip_fraction)
 
     train_state.epoch += 1
     return train_state, train_metrics
@@ -437,7 +463,9 @@ class Trainer:
             optimizer (optax.GradientTransformation): the optimizer to use.
             checkpoint_dir (typing.Optional[PathLike], optional): path to the directory to save checkpoints at / load checkpoints from. Defaults to None.
             trainable_getter (typing.Optional[typing.Callable[[TrainableModel], PyTree]], optional): A function to specify what parameters in the model to train; the rest will be not be trained. This function takes in a model instance and outputs a PyTree (e.g. tuple or list) of parameters to train. Defaults to None.
-            grad_clip (typing.Optional[optax.GradientTransformation], optional): Gradient clipping to apply before optimizer to avoid training instability. If None, then will default to optax.clip_by_global_norm(0.5). Defaults to None.
+            grad_clip (typing.Optional[optax.GradientTransformation], optional): Gradient transformation chained before the optimizer, such as popsim.ml.grad_clipping.clip_by_running_norm.
+                A line-search optimizer such as optax.lbfgs needs None: its line search evaluates the loss itself, so the gradients it is given must be those of that loss.
+                Defaults to None, the optimizer receives the gradients unchanged.
             resume (bool, optional): If True and checkpoint_dir has a checkpoint, restore the latest one (model, optimizer state, and epoch counter) and continue training from there. Defaults to False.
             checkpoint_max_to_keep (int, optional): How many best-by-validation-loss checkpoints to keep. The latest checkpoint is always kept as well. Defaults to 1.
             ema_horizon_epochs (float | None, optional): Horizon of the weight average in epochs.
@@ -456,9 +484,10 @@ class Trainer:
         else:
             partition_fn = make_partition_by_members(trainable_getter or (lambda m: m))
 
-        # Add gradient clipping to the optimizer.
-        grad_clip = grad_clip or optax.clip_by_global_norm(0.5)
-        optimizer = optax.chain(grad_clip, optimizer)
+        # The train step hands every update the loss value and function, which a plain GradientTransformation does not take
+        optimizer = optax.with_extra_args_support(optimizer)
+        if grad_clip is not None:
+            optimizer = optax.chain(grad_clip, optimizer)
         self.partition_fn = partition_fn
         self.ema_horizon_epochs = ema_horizon_epochs
         self.train_state = TrainState.create_new(model, self.partition_fn, optimizer, average_weights=ema_horizon_epochs is not None)

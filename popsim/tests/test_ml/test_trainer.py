@@ -16,6 +16,7 @@ from popsim.ml.checkpointing import CHECKPOINT_FORMATS, TrainState, restore_mode
 from popsim.ml.dataloading import DataLoader, make_time_dep_dataloader, make_time_indep_dataloader
 from popsim.ml.envs import ModuleTrainingEnv
 from popsim.ml.eval import make_val_loss_eval_fn, run_evals
+from popsim.ml.grad_clipping import clip_by_running_norm
 from popsim.ml.loggers import LoggerBase, NullLogger
 from popsim.ml.loss import IntegralLoss
 from popsim.ml.partition import make_partition_by_members
@@ -515,10 +516,114 @@ def test_resume_across_wall_budget_matches_uninterrupted(tmpdir, ema_horizon_epo
     session_3 = _make_trainer(checkpoint_dir, resume=True)
     assert session_3.train_state.epoch == 2
     resumed_test_results = session_3.train(**_train_kwargs())
-    assert session_3.checkpoint_manager.all_steps() == [5]
+    # Only the best and the latest checkpoint are kept: without averaging the validation of epoch 4 is the best
+    steps_kept_expected = [4, 5] if ema_horizon_epochs is None else [5]
+    assert session_3.checkpoint_manager.all_steps() == steps_kept_expected
 
     chex.assert_trees_all_equal(session_3.train_state, reference.train_state)
     chex.assert_trees_all_equal(resumed_test_results, reference_test_results)
+
+
+# Samples of the gradient clipping tests
+# every gradient of a model at w = 0 has norm 2 but that of the last sample, 1000 times larger
+CLIP_TEST_EPOCH_STEPS = 6
+CLIP_TEST_X = np.ones(CLIP_TEST_EPOCH_STEPS)
+CLIP_TEST_Y = np.asarray([1.0, 1.0, 1.0, 1.0, 1.0, 1000.0])
+# Small enough that w, and with it every gradient, stays within 1 percent over the test
+CLIP_TEST_LEARNING_RATE = 1e-7
+
+
+def test_train_epoch_reports_grad_norms_and_clipped_fraction():
+    """An epoch reports the gradient norms before the clip and the fraction of its steps clip_by_running_norm clipped.
+
+    The outlier of the first epoch comes before min_norms norms are recorded and passes.
+    The one of the second epoch is clipped to 10 times the median norm, so w moves by the learning rate times 20 instead of 2000.
+    Without clip_by_running_norm an epoch reports the norms and no clipped fraction.
+    """
+    partition_fn = make_partition_by_members(lambda m: m)
+    dl = _xy_dataloader(CLIP_TEST_X, CLIP_TEST_Y, batch_size=1)
+    model = _LinearModel(w=jnp.array(0.0))
+    sgd = optax.sgd(CLIP_TEST_LEARNING_RATE)
+    grad_clip = clip_by_running_norm(window_steps=50, max_ratio=10.0, min_norms=10)
+    optimizer = optax.chain(grad_clip, sgd)
+    train_state = TrainState.create_new(model, partition_fn, optimizer)
+
+    train_state, metrics_epoch_1 = train_epoch(train_state, partition_fn, _squared_error, optimizer, dl)
+    w_before_epoch_2 = float(train_state.model.w)
+    train_state, metrics_epoch_2 = train_epoch(train_state, partition_fn, _squared_error, optimizer, dl)
+    w_after_epoch_2 = float(train_state.model.w)
+    w_step_epoch_2 = w_after_epoch_2 - w_before_epoch_2
+
+    assert metrics_epoch_1["train/grad_clip_fraction"] == 0.0
+    assert metrics_epoch_2["train/grad_clip_fraction"] == 1 / CLIP_TEST_EPOCH_STEPS
+    for metrics in (metrics_epoch_1, metrics_epoch_2):
+        np.testing.assert_allclose(metrics["train/grad_norm_median"], 2.0, rtol=0.01)
+        np.testing.assert_allclose(metrics["train/grad_norm_max"], 2000.0, rtol=0.01)
+    # Five steps along a gradient of norm 2 and the clipped one along 20
+    w_step_expected = CLIP_TEST_LEARNING_RATE * (5 * 2.0 + 20.0)
+    np.testing.assert_allclose(w_step_epoch_2, w_step_expected, rtol=0.01)
+
+    train_state_plain = TrainState.create_new(model, partition_fn, sgd)
+    _, metrics_plain = train_epoch(train_state_plain, partition_fn, _squared_error, sgd, dl)
+    np.testing.assert_allclose(metrics_plain["train/grad_norm_max"], 2000.0, rtol=0.01)
+    assert "train/grad_clip_fraction" not in metrics_plain
+
+
+@pytest.mark.parametrize("checkpoint_format", CHECKPOINT_FORMATS)
+def test_resumed_run_keeps_grad_clip_window(tmpdir, checkpoint_format):
+    """A run resumed after its first epoch clips the outlier of its second epoch like an uninterrupted run.
+
+    The clip needs the norms recorded before the resume: on the 5 norms the second epoch records before its outlier it would clip nothing.
+    """
+    test_eval_suite = {"loss": make_val_loss_eval_fn(_squared_error)}
+
+    # Validation on the samples without the outlier, whose loss (w - 1)^2 falls by a resolvable 6e-6 of itself over the second epoch,
+    # so the second epoch holds the best checkpoint, the one train() ends on
+    x_val = CLIP_TEST_X[:-1]
+    y_val = CLIP_TEST_Y[:-1]
+
+    def _train_kwargs() -> dict:
+        train_dl = _xy_dataloader(CLIP_TEST_X, CLIP_TEST_Y, batch_size=1)
+        eval_dl = _xy_dataloader(x_val, y_val, batch_size=None)
+        return dict(
+            train_dl=train_dl,
+            val_dl=eval_dl,
+            test_dl=eval_dl,
+            test_eval_suite=test_eval_suite,
+            max_epochs=2,
+            epochs_per_val=1,
+            logger=NullLogger(),
+        )
+
+    def _make_trainer(checkpoint_dir, resume=False):
+        model = _LinearModel(w=jnp.array(0.0))
+        optimizer = optax.sgd(CLIP_TEST_LEARNING_RATE)
+        grad_clip = clip_by_running_norm(window_steps=50, max_ratio=10.0, min_norms=10)
+        return Trainer(
+            model=model,
+            loss_fn=_squared_error,
+            optimizer=optimizer,
+            checkpoint_dir=checkpoint_dir,
+            grad_clip=grad_clip,
+            resume=resume,
+            checkpoint_format=checkpoint_format,
+        )
+
+    reference = _make_trainer(tmpdir / "reference")
+    reference.train(**_train_kwargs())
+    # The reference ends on the state after its last step, the outlier of the second epoch, which was clipped
+    assert reference.train_state.step == 2 * CLIP_TEST_EPOCH_STEPS
+    clip_scale_reference = optax.tree.get(reference.train_state.opt_state, "clip_scale")
+    np.testing.assert_allclose(clip_scale_reference, 0.01, rtol=0.01)
+
+    checkpoint_dir = tmpdir / "resumed"
+    session_1 = _make_trainer(checkpoint_dir)
+    assert session_1.train(**_train_kwargs(), max_wall_seconds=0.0) is None
+    session_2 = _make_trainer(checkpoint_dir, resume=True)
+    assert session_2.train_state.epoch == 1
+    session_2.train(**_train_kwargs())
+
+    chex.assert_trees_all_equal(session_2.train_state, reference.train_state)
 
 
 def test_patience_count_survives_wall_budget_resumes(tmpdir):
