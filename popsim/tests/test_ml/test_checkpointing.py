@@ -166,6 +166,42 @@ def test_checkpoint_retention(tmpdir, checkpoint_format):
 
 
 @pytest.mark.parametrize("checkpoint_format", CHECKPOINT_FORMATS)
+def test_non_finite_loss_never_ranks_checkpoint(tmpdir, checkpoint_format):
+    """A checkpoint saved with a NaN or infinite loss is kept only as the latest.
+
+    The best checkpoint saved before it stays on disk and stays the best,
+    and while every loss on disk is non-finite there is no best checkpoint.
+    """
+    base = TrainState.create_new(
+        model={"w": np.zeros(3)},
+        partition_fn=_partition_inexact,
+        optimizer=optax.adam(1e-3),
+    )
+    manager = create_default_checkpoint_manager(tmpdir / "ckpt", max_to_keep=1, checkpoint_format=checkpoint_format)
+
+    # (epoch, loss, steps on disk after the save, best step after the save)
+    save_sequence = [
+        (1, float("inf"), [1], None),
+        (2, float("nan"), [2], None),
+        (3, 0.5, [3], 3),
+        (4, float("nan"), [3, 4], 3),
+        (5, float("-inf"), [3, 5], 3),
+        (6, 0.9, [3, 6], 3),
+    ]
+    for epoch, loss, expected_steps, expected_best in save_sequence:
+        train_state = _train_state_at_epoch(base, epoch)
+        save_train_state(train_state, manager, loss=loss)
+        assert manager.all_steps() == expected_steps, (epoch, loss)
+        assert manager.best_step() == expected_best, (epoch, loss)
+        if expected_best is None:
+            with pytest.raises(FileNotFoundError):
+                restore_train_state(manager, base)
+
+    restored_best = restore_train_state(manager, base)
+    chex.assert_trees_all_equal(restored_best, _train_state_at_epoch(base, 3))
+
+
+@pytest.mark.parametrize("checkpoint_format", CHECKPOINT_FORMATS)
 def test_averaged_train_state_round_trip(tmpdir, checkpoint_format):
     """An averaging train state restores its live model and its average exactly.
 

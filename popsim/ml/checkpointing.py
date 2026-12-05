@@ -3,11 +3,12 @@ Utilities for saving and loading model and training checkpoints.
 
 Two checkpoint formats share one API (CheckpointFormat):
 "orbax" saves each array item as a tensorstore OCDBT database, built for large and sharded models, about 40 files per checkpoint.
-"minimal" saves each checkpoint as one uncompressed .npz file, written, pruned and restored by POPSIM alone.
+"minimal" saves each checkpoint as one uncompressed .npz file, written, pruned, and restored by POPSIM.
 Both hold the same items, metadata and loss, and convert_checkpoints rewrites one format as the other.
 """
 
 import json
+import math
 import os
 import typing
 from os import PathLike
@@ -16,6 +17,7 @@ from pathlib import Path
 import chex
 import equinox as eqx
 import jax
+import loguru
 import numpy as np
 import optax
 import orbax.checkpoint as ocp
@@ -93,6 +95,25 @@ def _validation_loss(metrics: dict) -> float:
     return metrics["loss"]
 
 
+def _ranked_metrics(loss: float | None, step: int) -> dict | None:
+    """Metrics the checkpoint step is saved with, None when it has no loss or a non-finite one.
+
+    A checkpoint without metrics is unranked: it never counts as best.
+    A NaN loss must not be ranked because it compares False against every loss,
+    so the sort around it is arbitrary and a worse checkpoint can rank as the best while the best one is pruned.
+    An infinite loss would be the best of a run whose every validation diverged.
+    """
+    if loss is None:
+        return None
+    if not math.isfinite(loss):
+        loguru.logger.warning(
+            f"Validation loss is {loss} at checkpoint {step}. "
+            "The checkpoint is saved unranked, so it resumes the run but is never the best checkpoint."
+        )
+        return None
+    return {"loss": loss}
+
+
 def partition_saveable(pytree: PyTree) -> tuple[PyTree, PyTree]:
     """Partition a pytree into saveable and non-saveable parts."""
     return eqx.partition(pytree, eqx.is_array_like)
@@ -158,11 +179,13 @@ class OrbaxCheckpointManager(ocp.CheckpointManager):
     """
 
     def save_items(self, step: int, items: dict[str, PyTree], metadata: dict, loss: float | None):
-        """Save the array items and the metadata as checkpoint step, ranked by loss, a no-op for a step at or below the latest."""
+        """Save the array items and the metadata as checkpoint step, a no-op for a step at or below the latest.
+
+        The checkpoint is ranked by loss, unranked without a loss or with a non-finite one (_ranked_metrics).
+        """
         items_save = {item_name: ocp.args.StandardSave(item) for item_name, item in items.items()}
         composite_save = ocp.args.Composite(metadata=ocp.args.JsonSave(metadata), **items_save)
-        # A None loss must be saved as no metrics, a None metric breaks the best-checkpoint ranking.
-        metrics = {"loss": loss} if loss is not None else None
+        metrics = _ranked_metrics(loss, step)
         self.save(step, args=composite_save, metrics=metrics)
         self.wait_until_finished()
 
@@ -203,7 +226,7 @@ class MinimalCheckpointManager:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.max_to_keep = max_to_keep
-        # The metrics of every checkpoint on disk, None for one saved without a loss
+        # The metrics of every checkpoint on disk, None for an unranked one
         self._metrics: dict[int, dict | None] = {}
         for step in saved_checkpoint_steps(self.directory, "minimal"):
             self._metrics[step] = self._read_json_member(step, _MINIMAL_METRICS_MEMBER)
@@ -224,7 +247,7 @@ class MinimalCheckpointManager:
         return max(self._metrics, default=None)
 
     def _steps_worst_first(self) -> list[int]:
-        """The steps saved with a loss, highest loss first, sorted as orbax's BestN and best_step sort them.
+        """The ranked steps, highest loss first, sorted as orbax's BestN and best_step sort them.
 
         The sort is stable, so of two equal losses the later step ranks better.
         """
@@ -232,23 +255,24 @@ class MinimalCheckpointManager:
         return sorted(steps_with_loss, key=lambda step: _validation_loss(self._metrics[step]), reverse=True)
 
     def best_step(self) -> int | None:
-        """The step with the lowest loss, None when no checkpoint has one."""
+        """The step with the lowest loss, None when no checkpoint is ranked"""
         steps_worst_first = self._steps_worst_first()
         return steps_worst_first[-1] if steps_worst_first else None
 
     def metrics(self, step: int) -> dict | None:
-        """The metrics saved with checkpoint step, {"loss": loss}, or None when it was saved without a loss."""
+        """The metrics saved with checkpoint step, {"loss": loss}, or None when it is unranked"""
         return self._metrics[step]
 
     def save_items(self, step: int, items: dict[str, PyTree], metadata: dict, loss: float | None):
-        """Save the array items and the metadata as checkpoint step, ranked by loss, a no-op for a step at or below the latest.
+        """Save the array items and the metadata as checkpoint step, a no-op for a step at or below the latest.
 
+        The checkpoint is ranked by loss, unranked without a loss or with a non-finite one (_ranked_metrics).
         The file is written under a temporary name, synced, then renamed into place, so a partial file is never visible.
         """
         latest_step = self.latest_step()
         if latest_step is not None and step <= latest_step:
             return
-        metrics = {"loss": loss} if loss is not None else None
+        metrics = _ranked_metrics(loss, step)
         items_json = json.dumps(list(items))
         metadata_json = json.dumps(metadata)
         metrics_json = json.dumps(metrics)
@@ -372,7 +396,7 @@ def create_default_checkpoint_manager(
 
     It keeps the max_to_keep best checkpoints by validation loss, plus the latest checkpoint for resuming.
     Nothing is deleted while at most max_to_keep checkpoints exist.
-    A checkpoint saved without a loss never counts as best,
+    A checkpoint saved without a loss, or with a NaN or infinite one, never counts as best,
     and is deleted once it is no longer the latest and more than max_to_keep checkpoints exist.
     Deletion only happens on save(), so a restore-only manager never deletes checkpoints.
 
@@ -435,6 +459,7 @@ def save_train_state(
         train_state (TrainState): the training state to save.
         checkpoint_manager (CheckpointManager): the checkpoint manager to save to.
         loss (float | None): the validation loss of the model, None for an epoch without validation.
+            A NaN or infinite loss saves the checkpoint unranked, as None does.
         early_stopping_state (dict | None): the trainer's EarlyStopping.state(), None for a run without early stopping.
     """
     metadata = {
@@ -455,8 +480,8 @@ def _step_to_restore(checkpoint_manager: CheckpointManager, step: int | None) ->
     if step_to_restore is None:
         raise FileNotFoundError(
             f"No validated checkpoint in {checkpoint_manager.directory}. "
-            "Checkpoints saved without a validation DataLoader or by the wall-clock budget carry no loss, "
-            "so none of them can be the best checkpoint."
+            "Checkpoints saved without a validation DataLoader, by the wall-clock budget, "
+            "or with a NaN or infinite validation loss are unranked, so none of them can be the best checkpoint."
         )
     return step_to_restore
 
