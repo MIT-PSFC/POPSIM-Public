@@ -1,3 +1,4 @@
+import math
 import time
 import typing
 
@@ -162,8 +163,8 @@ class XarrayPreppedDataset:
 
     def update_prng_seed(self, key: int) -> "XarrayPreppedDataset":
         """Generate new random numbers for each sample in the dataset and add them as a new variable."""
-        np.random.seed(key)
-        random_numbers = np.random.randint(low=0, high=2**32, size=(self.n_samples,))
+        rng = np.random.default_rng(key)
+        random_numbers = rng.integers(low=0, high=2**32, size=(self.n_samples,))
         if PRNG_KEY_VAR in self.ds:
             self.ds[PRNG_KEY_VAR].data = random_numbers
         else:
@@ -230,8 +231,7 @@ class DataLoader:
 
         if self.generate_prng:
             # When shuffling, presume training mode.
-            # Seed *must* be in [0, 2**32) for np.random.seed compatibility.
-            # Also, in x32 mode Jax defaults to int32, so we use that here. This is plenty of seeds and keys in either mode.
+            # In x32 mode Jax defaults to int32, so we use that here. This is plenty of seeds and keys in either mode.
             seed = jax.random.randint(key_prng, (), minval=0, maxval=jnp.iinfo(jnp.int32).max, dtype=jnp.int32).item()
             self.dataset.update_prng_seed(seed)
 
@@ -386,6 +386,100 @@ def _drop_nan_and_repad(ds_orig, time_var_dim, how, subset):
         return ds_padded
     else:
         return ds_cleaned
+
+
+def _padded_for_last_window(ds: xr.Dataset, time_dim: str, segment_length: int, segment_stride: int) -> xr.Dataset:
+    """Pad the end of the time dimension with NaN so that a whole window starts at every stride up to the last time step.
+
+    xbatcher only makes whole windows, so without the padding the steps after the last whole window are in no sample.
+    The padded slices are NaN, as the slices after the end of a short episode are.
+    A variable that can hold neither a NaN nor a NaT repeats its last slice instead and keeps its dtype.
+    """
+    n_times = ds.sizes[time_dim]
+    last_window_start = ((n_times - 1) // segment_stride) * segment_stride
+    n_pad = last_window_start + segment_length - n_times
+    if n_pad <= 0:
+        return ds
+    pad_width = {time_dim: (0, n_pad)}
+    ds_padded = ds.pad(pad_width)
+    for name, variable in ds.variables.items():
+        holds_nan = variable.dtype.kind in "fcmM"
+        if time_dim not in variable.dims or holds_nan:
+            continue
+        ds_padded[name] = variable.pad(pad_width, mode="edge")
+    return ds_padded
+
+
+def _check_segment_arguments(segment_length: int | None, segment_overlap: int, max_padding_fraction: float) -> None:
+    """Raise for a segment overlap or a padding fraction that no set of samples exists for"""
+    if not 0 <= max_padding_fraction <= 1:
+        raise ValueError(f"max_padding_fraction must be from 0 to 1. Got {max_padding_fraction}.")
+    if segment_length is None and segment_overlap != 0:
+        raise ValueError("segment_overlap should be 0 when segment_length is None.")
+    if segment_length is not None and not 0 <= segment_overlap < segment_length:
+        raise ValueError(
+            f"segment_overlap must be at least 0 and less than segment_length. Got overlap {segment_overlap} and length {segment_length}."
+        )
+
+
+def _samples_within_padding_limit(sample_ds: xr.Dataset, time_coord: str, time_dim: str, max_padding_fraction: float) -> xr.Dataset:
+    """Drop the samples with too much padding, before the end of every sample is forward-filled.
+
+    The padding of a sample is its time steps without a valid time, the steps after the end of its episode.
+    A sample is dropped when more than max_padding_fraction of its time steps are padding.
+    A sample holding a single valid time step is always dropped:
+    the last step of its episode alone spans no time, so a loss integrated over time gets nothing from it.
+    """
+    n_times = sample_ds.sizes[time_dim]
+    n_valid_times = sample_ds[time_coord].notnull().sum(time_dim).values
+    n_padded_times = n_times - n_valid_times
+    mask_single_step = n_valid_times == 1
+    mask_over_padded = (n_valid_times > 1) & (n_padded_times > max_padding_fraction * n_times)
+    mask_dropped = mask_single_step | mask_over_padded
+    if not mask_dropped.any():
+        return sample_ds
+    n_single_step = int(mask_single_step.sum())
+    n_over_padded = int(mask_over_padded.sum())
+    logger.info(
+        f"Dropped {n_single_step} samples holding a single valid time step, the last step of their episode, "
+        f"and {n_over_padded} samples with more than {max_padding_fraction:.0%} of their {n_times} time steps padded."
+    )
+    return sample_ds.isel({DEFAULT_SAMPLE_DIM: ~mask_dropped})
+
+
+def _count_interior_dropped_slices(
+    ds: xr.Dataset, episode_dim: str, time_dim: str, how: str, subset: typing.Iterable[str]
+) -> tuple[int, int]:
+    """Count the time slices a NaN drop takes from inside the episodes, and the episodes it takes one from.
+
+    A slice dropped before the first or after the last complete slice of an episode only shortens the episode,
+    since the slices holding a NaN are trimmed from both ends afterwards.
+    One dropped from between complete slices leaves a longer time step across the gap.
+    The slices counted as dropped are those Dataset.dropna drops from each episode along time_dim.
+    """
+    count_valid = xr.zeros_like(ds[episode_dim], dtype=np.int64)
+    size_per_slice = 0
+    for name in subset:
+        variable = ds[name]
+        if time_dim not in variable.dims:
+            continue
+        dims_reduced = [dim for dim in variable.dims if dim not in (episode_dim, time_dim)]
+        count_valid_variable = variable.count(dims_reduced)
+        count_valid = count_valid + count_valid_variable
+        size_per_slice += math.prod(variable.sizes[dim] for dim in dims_reduced)
+    if time_dim not in count_valid.dims:
+        return 0, 0
+    count_valid_values = count_valid.transpose(episode_dim, time_dim).values
+    mask_complete = count_valid_values == size_per_slice
+    mask_dropped = ~mask_complete if how == "any" else count_valid_values == 0
+    mask_complete_reversed = mask_complete[:, ::-1]
+    complete_at_or_before = np.maximum.accumulate(mask_complete, axis=1)
+    complete_at_or_after = np.maximum.accumulate(mask_complete_reversed, axis=1)[:, ::-1]
+    mask_interior_dropped = mask_dropped & complete_at_or_before & complete_at_or_after
+    mask_episode_with_gap = mask_interior_dropped.any(axis=1)
+    n_slices = int(mask_interior_dropped.sum())
+    n_episodes = int(mask_episode_with_gap.sum())
+    return n_slices, n_episodes
 
 
 def _backfilled_along_axis(values: np.ndarray, axis: int) -> np.ndarray:
@@ -585,10 +679,11 @@ def make_dataloaders(
     fill_last: bool | typing.Sequence[bool] = False,
     history_vars: list[str] | None = None,
     history_length: int = 0,
+    max_padding_fraction: float | typing.Sequence[float] = 1.0,
 ) -> typing.Sequence[DataLoader]:
     """Create DataLoaders from a list of datasets. Each dataset is processed independently to create a DataLoader.
 
-    `batch_size`, `segment_length`, `segment_overlap`, `shuffle`, `nan_handling`, `drop_last`, `pad_last` and `fill_last` may be provided as sequences of the same size as the number of datasets,
+    `batch_size`, `segment_length`, `segment_overlap`, `shuffle`, `nan_handling`, `drop_last`, `pad_last`, `fill_last`, and `max_padding_fraction` may be provided as sequences of the same size as the number of datasets,
     in which case each dataset will be processed with the corresponding value from the sequence.
     If they are provided as a single value, that value will be used for all datasets.
     If `shuffle` is not provided, the first dataset will be shuffled and the rest will not be, which is a common pattern for train/val/test splits.
@@ -612,6 +707,7 @@ def make_dataloaders(
         fill_last (bool, typing.Sequence[bool], optional): Whether to fill the final partial batch with samples drawn at random from the rest of the epoch, so every batch is full and every sample counts. Meant for training. Defaults to False.
         history_vars (list[str], optional): Passed to make_time_dep_dataloader for every dataset, see that function for details. Defaults to None.
         history_length (int, optional): Passed to make_time_dep_dataloader for every dataset, see that function for details. Defaults to 0.
+        max_padding_fraction (float, typing.Sequence[float], optional): Passed to make_time_dep_dataloader, see that function for details. Defaults to 1.0.
 
     Returns:
         list[DataLoader]: List of DataLoaders created from the input datasets.
@@ -622,6 +718,8 @@ def make_dataloaders(
         )
     if state_init_vars is None and history_vars:
         raise ValueError("history_vars are only valid for making time-dependent dataloaders, when state_init_vars are provided")
+    if state_init_vars is None and max_padding_fraction != 1.0:
+        raise ValueError("max_padding_fraction is only valid for making time-dependent dataloaders, when state_init_vars are provided")
 
     n_datasets = len(datasets)
     batch_size = _broadcast_per_dataset("batch_size", batch_size, n_datasets, (int,), none_default=[None] * n_datasets)
@@ -634,6 +732,7 @@ def make_dataloaders(
     drop_last = _broadcast_per_dataset("drop_last", drop_last, n_datasets, (bool,))
     pad_last = _broadcast_per_dataset("pad_last", pad_last, n_datasets, (bool,))
     fill_last = _broadcast_per_dataset("fill_last", fill_last, n_datasets, (bool,))
+    max_padding_fraction = _broadcast_per_dataset("max_padding_fraction", max_padding_fraction, n_datasets, (float, int))
 
     if state_init_vars is None:
 
@@ -659,7 +758,9 @@ def make_dataloaders(
         ]
     else:
 
-        def dl_fun(ds_, batch_size, segment_length, segment_overlap, shuffle, nan_handling, drop_last, pad_last, fill_last):
+        def dl_fun(
+            ds_, batch_size, segment_length, segment_overlap, shuffle, nan_handling, drop_last, pad_last, fill_last, max_padding_fraction
+        ):
             return make_time_dep_dataloader(
                 ds=ds_,
                 time_coord=time_coord,
@@ -679,12 +780,23 @@ def make_dataloaders(
                 fill_last=fill_last,
                 history_vars=history_vars,
                 history_length=history_length,
+                max_padding_fraction=max_padding_fraction,
             )
 
         return [
-            dl_fun(ds_, batch_size, seg_len, seg_overlap, sh, nan_handling, dl_, pl, fl)
-            for ds_, batch_size, seg_len, seg_overlap, sh, nan_handling, dl_, pl, fl in zip(
-                datasets, batch_size, segment_length, segment_overlap, shuffle, nan_handling, drop_last, pad_last, fill_last, strict=True
+            dl_fun(ds_, batch_size, seg_len, seg_overlap, sh, nan_handling, dl_, pl, fl, max_pad)
+            for ds_, batch_size, seg_len, seg_overlap, sh, nan_handling, dl_, pl, fl, max_pad in zip(
+                datasets,
+                batch_size,
+                segment_length,
+                segment_overlap,
+                shuffle,
+                nan_handling,
+                drop_last,
+                pad_last,
+                fill_last,
+                max_padding_fraction,
+                strict=True,
             )
         ]
 
@@ -736,7 +848,16 @@ def make_time_indep_dataloader(
     if ds[time_coord].chunks is not None:
         ds[time_coord] = ds[time_coord].load()
 
-    sample_ds = ds.stack({DEFAULT_SAMPLE_DIM: (episode_var_dim, time_var_dim)}).dropna(DEFAULT_SAMPLE_DIM)
+    stacked_ds = ds.stack({DEFAULT_SAMPLE_DIM: (episode_var_dim, time_var_dim)})
+    sample_ds = stacked_ds.dropna(DEFAULT_SAMPLE_DIM)
+    n_slots = stacked_ds.sizes[DEFAULT_SAMPLE_DIM]
+    n_samples = sample_ds.sizes[DEFAULT_SAMPLE_DIM]
+    mask_valid_time = ds[time_coord].notnull()
+    n_valid_times = int(mask_valid_time.sum())
+    logger.info(
+        f"Kept {n_samples} samples out of {n_slots} (episode, time) slots, {n_valid_times} of which hold a valid time. "
+        "Every other slot holds a NaN in one of the variables."
+    )
     sample_ds = sample_ds.transpose(DEFAULT_SAMPLE_DIM, ...)
 
     if batch_size is None:
@@ -792,12 +913,22 @@ def make_time_dep_dataloader(
     fill_last: bool = False,
     history_vars: list[str] | None = None,
     history_length: int = 0,
+    max_padding_fraction: float = 1.0,
 ) -> DataLoader:
     """Given a multi-episode time series dataset, generate a DataLoader. This function does some pre-processing, and you should expect the resultant data to have the following properties:
         1 (optionally). Time slices where any of the input/target/state/extra vars are NaN are dropped
         - How this is handled is determined by the `nan_handling` argument. "drop_slice_any" and "drop_slice_all" will remove time slices with any or all NaNs respectively (note that this will cause inconsistent timesteps), while "drop_segment" will keep all time slices but drop samples containing NaNs after segmenting (loses more data but maintains consistent timesteps).
         2. The data is segmented into samples of length `segment_length` with `segment_overlap` overlap.
+        - A sample starts every `segment_length - segment_overlap` steps up to the last step of the episode,
+        so the samples of an episode do not depend on the lengths of the other episodes.
+        - A `segment_length` longer than the time axis gives one sample per episode, padded to that length.
         3. Incomplete samples at the end of the episode have their data and times forward-filled.
+        - With a `segment_length`, a sample holding a single valid time step, the last step of its episode alone, is dropped,
+        since it spans no time.
+        - With a `segment_length`, a sample with more than `max_padding_fraction` of its time steps forward-filled is dropped.
+        - Without one, every episode is one sample padded to the longest episode, and none is dropped for its padding.
+        - Each filled time is one time_epsilon after the time before it,
+        and the simple Euler and discrete steppers hold the state over those steps.
         4. Samples where input/target/state/extra vars contain NaN are dropped, or error is raised.
         5 (optionally). Every sample carries the past of its episode in the variables "<var>_history" of the `history_vars`,
         which are handed to the state initialization beside the first time step of the state_init_vars.
@@ -827,6 +958,10 @@ def make_time_dep_dataloader(
         fill_last (bool, optional): Whether to fill the final partial batch with samples drawn at random from the rest of the epoch. Defaults to False.
         history_vars (list[str], optional): Names of the variables whose past is attached to every sample, each one of the input/target/state/extra vars. Defaults to None.
         history_length (int, optional): Number of time steps in the history, at least 1 with history_vars. Defaults to 0.
+        max_padding_fraction (float, optional): Largest fraction of the time steps of a sample that may be forward-filled padding, from 0 to 1.
+            A sample at the end of an episode with more padding is dropped.
+            Only applies with a `segment_length`.
+            Defaults to 1.0, which keeps every sample with at least 2 valid time steps.
 
     Returns:
         DataLoader: DataLoader for training the model wrapping a XarrayPreppedDataset.
@@ -834,11 +969,10 @@ def make_time_dep_dataloader(
     if extra_vars is None:
         extra_vars = []
 
+    _check_segment_arguments(segment_length, segment_overlap, max_padding_fraction)
+
     assert time_coord in ds.coords, f"Time coordinate {time_coord} not found in dataset."
     assert episode_coord in ds.coords, f"Episode coordinate {episode_coord} not found in dataset."
-
-    if segment_length is None and segment_overlap != 0:
-        raise ValueError("segment_overlap should be 0 when segment_length is None.")
 
     if nan_handling not in ["drop_slice_all", "drop_slice_any", "drop_segment"]:
         raise ValueError(
@@ -855,12 +989,18 @@ def make_time_dep_dataloader(
     if episode_var_dim not in ds[time_coord].dims:
         ds, time_var_dim = expand_time_dim(ds, episode_var_dim, time_coord, f"{time_var_dim}_slice")
 
-    if nan_handling == "drop_slice_all":
-        # Drop time slices where all of the training vars are NaN. If any NaNs remain after this, an error will be raised later.
-        ds = ds.groupby(episode_var_dim).map(lambda episode: _drop_nan_and_repad(episode, time_var_dim, how="all", subset=training_vars))
-    elif nan_handling == "drop_slice_any":
-        # Drop time slices where any of the training vars are NaN.
-        ds = ds.groupby(episode_var_dim).map(lambda episode: _drop_nan_and_repad(episode, time_var_dim, how="any", subset=training_vars))
+    if nan_handling in ("drop_slice_all", "drop_slice_any"):
+        # "drop_slice_all" drops the time slices where all of the training vars are NaN, and any NaN left raises an error later.
+        # "drop_slice_any" drops the time slices where any of the training vars is NaN.
+        how = "all" if nan_handling == "drop_slice_all" else "any"
+        n_interior_slices, n_interior_episodes = _count_interior_dropped_slices(ds, episode_var_dim, time_var_dim, how, training_vars)
+        if n_interior_slices > 0:
+            logger.warning(
+                f"nan_handling={nan_handling!r} dropped {n_interior_slices} time slices from between kept slices of {n_interior_episodes} episodes. "
+                "The time step across each gap is longer than the others, "
+                "and a module that advances a fixed time per call (StepperType.DISCRETE) falls behind the targets after it."
+            )
+        ds = ds.groupby(episode_var_dim).map(lambda episode: _drop_nan_and_repad(episode, time_var_dim, how=how, subset=training_vars))
 
     # Shift each episode to remove time slices where any nan is present at the start
     ds = shift_time_to_not_nan(
@@ -879,11 +1019,14 @@ def make_time_dep_dataloader(
     # However, we want to keep all other dimensions the same.
     non_episode_time_dims = {k: v for k, v in ds.sizes.items() if k not in [episode_var_dim, time_var_dim]}
 
+    segments_episodes = segment_length is not None
     if segment_length is None:
         # If the segment length is not specified, use the full episode as the segment.
         segment_length = ds.sizes[time_var_dim]
 
     model_dims = {time_var_dim: segment_length} | non_episode_time_dims
+    segment_stride = segment_length - segment_overlap
+    ds = _padded_for_last_window(ds, time_var_dim, segment_length, segment_stride)
 
     # Use a first call to Xbatcher to segment the episodes to the desired length and create a dataset with dimensions
     # (sample, time, other_dims).
@@ -929,6 +1072,10 @@ def make_time_dep_dataloader(
     extraneous_dims = [dim for dim, size in sample_ds.sizes.items() if size == 1 and dim != DEFAULT_SAMPLE_DIM]
     sample_ds = sample_ds.squeeze(extraneous_dims)
 
+    # A whole episode as the sample is padded to the longest episode, which says nothing about the episode
+    if segments_episodes:
+        sample_ds = _samples_within_padding_limit(sample_ds, time_coord, time_dim_sample_ds, max_padding_fraction)
+
     # Forward fill the end of each sample along the time dimension to handle segments with unequal lengths.
     # This is distinct from forward-filling the whole dataset because this set of nans are artificially created via the segmenting process.
     sample_ds = ffill_end_of_time_padding(sample_ds, time_coord, time_dim_sample_ds)
@@ -963,7 +1110,7 @@ def make_time_dep_dataloader(
         history_length=history_length,
         episode_dim=episode_var_dim,
         time_dim=time_var_dim,
-        segment_stride=segment_length - segment_overlap,
+        segment_stride=segment_stride,
         squeezed_dims=extraneous_dims,
     )
 

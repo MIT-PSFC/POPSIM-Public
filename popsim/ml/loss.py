@@ -34,13 +34,14 @@ class IntegralLoss(eqx.Module):
             the instantaneous loss between predictions and targets.
         nan_strategy (str): The strategy to use when encountering NaN values.
             Options are:
-            - "raise": Raise an error if NaN values are encountered (default).
+            - "ignore": Integrate the values as they are, so a NaN makes the integral NaN (default).
+            - "raise": Raise an error if NaN values are encountered.
             - "zero": Replace NaN values with zero.
             - "forward_fill": Fill NaN values with the last known non-NaN value.
 
     Args:
         instantaneous_loss (InstantaneousLoss): The instantaneous loss function to integrate.
-        nan_strategy (str, optional): The strategy for handling NaN values. Defaults to "raise".
+        nan_strategy (str, optional): The strategy for handling NaN values. Defaults to "ignore".
 
     Raises:
         ValueError: If an unknown nan_strategy is provided.

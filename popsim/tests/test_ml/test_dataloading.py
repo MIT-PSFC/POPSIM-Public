@@ -20,7 +20,7 @@ from popsim.ml.dataloading import (
 from popsim.modules.delay import DelayBuffer
 from popsim.modules.module_examples import InputIntegrator
 from popsim.simulate import StepperType
-from popsim.tests.figures import COLOR_GIVEN, COLOR_REFERENCE, save_dark_figure
+from popsim.tests.figures import COLOR_GIVEN, COLOR_REFERENCE, COLOR_RESULT, COLOR_WRONG, save_dark_figure
 from popsim.tests.fixtures import cmod_test_dataset, reduced_cmod_test_dataset  # noqa: F401  (pytest fixture)
 from popsim.tests.input_alignment import InputIntegratorEnv
 
@@ -67,7 +67,7 @@ def _run_dl_checks(dl, batch_size, expected_n_samps, shuffle, segment_length, co
     else:
         assert first_batches == second_round_batches
 
-@pytest.mark.parametrize("segmenting_case", [{"seg_length": 250, "seg_overlap": 25, "expected_n_samps" : 681}, {"seg_length": 250, "seg_overlap": 0, "expected_n_samps" : 600},
+@pytest.mark.parametrize("segmenting_case", [{"seg_length": 250, "seg_overlap": 25, "expected_n_samps" : 724}, {"seg_length": 250, "seg_overlap": 0, "expected_n_samps" : 655},
                                              {"seg_length": None, "seg_overlap": 0, "expected_n_samps" : 99}])
 @pytest.mark.parametrize("batch_size", [None, 1, 64, 1024, np.iinfo(np.int32).max])
 @pytest.mark.parametrize("shuffle", [True, False])
@@ -75,7 +75,8 @@ def _run_dl_checks(dl, batch_size, expected_n_samps, shuffle, segment_length, co
 def test_make_time_dep_dataloader(reduced_cmod_test_dataset, segmenting_case, batch_size, shuffle, convert_xr_to_jnp):
     ds, state_init_vars, input_vars, target_vars = reduced_cmod_test_dataset
 
-    # expected_n_samps were determined by manually checking the dataset.
+    # expected_n_samps were determined by manually checking the dataset:
+    # a shot of trimmed length L has one sample per multiple of seg_length - seg_overlap below L, less one when the last holds a single step.
     segment_length, segment_overlap, expected_n_samps = segmenting_case["seg_length"], segmenting_case["seg_overlap"], segmenting_case["expected_n_samps"]
     dl = make_time_dep_dataloader(
         ds=ds,
@@ -272,7 +273,11 @@ def test_prng(reduced_cmod_test_dataset):
     )
     
     # Check that when we grab the next batch, there is a "prng_key" variable in the dataset.
+    np.random.seed(0)
+    global_rng_state = np.random.get_state()[1].copy()
     batch = next(iter(dl))
+    # Drawing the keys leaves the global numpy RNG alone
+    np.testing.assert_array_equal(np.random.get_state()[1], global_rng_state)
     assert "prng_key" in batch.ds
     prng_key1 = dl.ds["prng_key"].data
     
@@ -1052,6 +1057,136 @@ def test_time_dep_dl_single_sample_keeps_sample_dim(convert_xr_to_jnp):
     np.testing.assert_allclose(np.asarray(targets["profile"])[0], ds["profile"].values[0])
 
 
+TAIL_SHOT_LENGTHS = {101: 25, 102: 17, 103: 10}
+TAIL_SEGMENT_LENGTH = 8
+
+
+def _tail_window_steps(
+    shots: list[int], segment_overlap: int, max_padding_fraction: float = 1.0, segment_length: int | None = TAIL_SEGMENT_LENGTH
+) -> dict[int, list[list[int]]]:
+    """Valid steps of every sample of each shot, from a loader over shots of unequal length on one NaN-padded time axis.
+
+    x = 1000 * shot + step, so the values of a sample name its shot and its valid steps.
+    """
+    num_times = max(TAIL_SHOT_LENGTHS[shot] for shot in shots)
+    x = np.full((len(shots), num_times), np.nan)
+    time = np.full((len(shots), num_times), np.nan)
+    for shot_idx, shot in enumerate(shots):
+        length = TAIL_SHOT_LENGTHS[shot]
+        x[shot_idx, :length] = 1000 * shot + np.arange(length)
+        time[shot_idx, :length] = 0.1 * shot + np.arange(length) * 1e-3
+    ds = xr.Dataset({"x": (("shot", "time_idx"), x)}, coords={"shot": shots, "time": (("shot", "time_idx"), time)})
+    dl = make_time_dep_dataloader(
+        ds=ds,
+        time_coord="time",
+        episode_coord="shot",
+        state_init_vars=["x"],
+        input_vars=["x"],
+        target_vars=["x"],
+        convert_xr_to_jnp=False,
+        segment_length=segment_length,
+        segment_overlap=segment_overlap,
+        shuffle=False,
+        nan_handling="drop_segment",
+        max_padding_fraction=max_padding_fraction,
+    )
+    sample_shots = dl.ds["shot"].values
+    sample_x = dl.ds["x"].values
+    mask_finite = np.isfinite(sample_x)
+    assert np.all(mask_finite)
+    steps_by_shot: dict[int, list[list[int]]] = {shot: [] for shot in shots}
+    for sample_idx, shot in enumerate(sample_shots):
+        # The forward-filled end of a sample repeats its last valid step
+        steps = np.unique(sample_x[sample_idx] - 1000 * shot)
+        steps_listed = steps.astype(int).tolist()
+        steps_by_shot[int(shot)].append(steps_listed)
+    return steps_by_shot
+
+
+@pytest.mark.parametrize(
+    "segment_overlap, expected_num_samples, expected_last_steps",
+    [
+        # Stride 8: step 24 of shot 101 and step 16 of shot 102 are alone in their window, which is dropped
+        (0, {101: 3, 102: 2, 103: 2}, {101: 23, 102: 15, 103: 9}),
+        # Stride 4: the windows that start at 20 and 12 hold the last 5 steps of shots 101 and 102
+        (4, {101: 6, 102: 4, 103: 3}, {101: 24, 102: 16, 103: 9}),
+    ],
+)
+def test_time_dep_dl_windows_reach_end_of_every_shot(segment_overlap, expected_num_samples, expected_last_steps, output_dir):
+    """Check that a window starts at every stride up to the last step of each shot, the longest shot included.
+
+    A shot gets the same samples alone as beside longer shots, so the windows of a shot do not depend on the other shots.
+    Only the last step alone in its window is in no sample, and no sample holds a single valid step.
+    """
+    shots = list(TAIL_SHOT_LENGTHS)
+    stride = TAIL_SEGMENT_LENGTH - segment_overlap
+    steps_by_shot = _tail_window_steps(shots, segment_overlap)
+
+    fig, axes = plt.subplots(len(shots), 1, figsize=(15, 9), constrained_layout=True, sharex=True)
+    for ax, shot in zip(axes, shots, strict=True):
+        length = TAIL_SHOT_LENGTHS[shot]
+        for window_idx, steps in enumerate(steps_by_shot[shot]):
+            window_end = steps[0] + TAIL_SEGMENT_LENGTH - 1
+            ax.plot([steps[0], window_end], [window_idx, window_idx], color=COLOR_GIVEN, linewidth=2, alpha=0.5)
+            window_idx_per_step = np.full(len(steps), window_idx)
+            ax.plot(steps, window_idx_per_step, "o", color=COLOR_RESULT, markersize=6)
+        ax.plot([], [], "o", color=COLOR_RESULT, label="valid steps of a sample")
+        ax.plot([], [], color=COLOR_GIVEN, linewidth=2, alpha=0.5, label="window of the sample, forward-filled past the shot")
+        ax.axvline(length - 1, color=COLOR_REFERENCE, linestyle="--", label="last step of the shot")
+        covered_steps = {step for steps in steps_by_shot[shot] for step in steps}
+        shot_steps = set(range(length))
+        uncovered_steps = sorted(shot_steps - covered_steps)
+        uncovered_zeros = np.zeros(len(uncovered_steps))
+        ax.plot(uncovered_steps, uncovered_zeros, "x", color=COLOR_WRONG, markersize=10, label="step in no sample")
+        ax.set_title(f"shot {shot}, {length} steps")
+        ax.set_ylabel("sample of the shot")
+        ax.legend(loc="upper left")
+    axes[-1].set_xlabel("time step of the shot")
+    fig.suptitle(f"samples of segment length {TAIL_SEGMENT_LENGTH} and overlap {segment_overlap} over shots of unequal length")
+    save_dark_figure(fig, output_dir / f"windows_overlap_{segment_overlap}.png")
+
+    for shot in shots:
+        length = TAIL_SHOT_LENGTHS[shot]
+        # A window per multiple of the stride below the length of the shot, cut at the end of the shot
+        window_starts = range(0, length, stride)
+        window_ends = [min(start + TAIL_SEGMENT_LENGTH, length) for start in window_starts]
+        windows_all = [list(range(start, end)) for start, end in zip(window_starts, window_ends, strict=True)]
+        windows_expected = [steps for steps in windows_all if len(steps) > 1]
+        assert steps_by_shot[shot] == windows_expected
+        assert len(steps_by_shot[shot]) == expected_num_samples[shot]
+        assert steps_by_shot[shot][-1][-1] == expected_last_steps[shot]
+
+        steps_alone = _tail_window_steps([shot], segment_overlap)
+        assert steps_alone[shot] == steps_by_shot[shot]
+
+
+@pytest.mark.parametrize(
+    "max_padding_fraction, expected_last_windows",
+    [
+        # The last window of shot 103 holds steps 8 and 9, so 6 of its 8 steps are padding
+        (1.0, {101: [16, 23], 102: [8, 15], 103: [8, 9]}),
+        (0.75, {101: [16, 23], 102: [8, 15], 103: [8, 9]}),
+        (0.5, {101: [16, 23], 102: [8, 15], 103: [0, 7]}),
+    ],
+)
+def test_time_dep_dl_drops_samples_over_padding_fraction(max_padding_fraction, expected_last_windows):
+    """Check that a sample is dropped only when more than max_padding_fraction of its steps are padding"""
+    shots = list(TAIL_SHOT_LENGTHS)
+    steps_by_shot = _tail_window_steps(shots, segment_overlap=0, max_padding_fraction=max_padding_fraction)
+    for shot in shots:
+        last_window = steps_by_shot[shot][-1]
+        assert [last_window[0], last_window[-1]] == expected_last_windows[shot]
+
+
+def test_time_dep_dl_keeps_whole_episodes_at_any_padding_fraction():
+    """Check that a whole episode as the sample is kept however much shorter than the longest episode it is"""
+    shots = list(TAIL_SHOT_LENGTHS)
+    steps_by_shot = _tail_window_steps(shots, segment_overlap=0, max_padding_fraction=0.0, segment_length=None)
+    for shot in shots:
+        steps_expected = list(range(TAIL_SHOT_LENGTHS[shot]))
+        assert steps_by_shot[shot] == [steps_expected]
+
+
 def _sample_id_dataloader(n_samples: int, batch_size: int, fill_last: bool):
     """A shuffled time-independent dataloader over one episode whose input sample_id names each sample."""
     sample_id = np.arange(n_samples, dtype=float)
@@ -1249,6 +1384,7 @@ def test_time_dep_dl_history_prefills_delay_buffer_with_steps_before_segment():
     """A delay buffer started from the history replays the steps of the shot before the segment, then the segment itself.
 
     A buffer seeded with the first step of the segment alone would return that step delay_length times.
+    Over the padded steps of a segment that ends with its shot the buffer is held, so the output of the last real step repeats.
     """
     delay_length = 5
     segment_length = 8
@@ -1287,15 +1423,22 @@ def test_time_dep_dl_history_prefills_delay_buffer_with_steps_before_segment():
     sample_shots = dl.ds["shot"].values
     sample_segment_idxs = dl.ds["input_batch"].values
     num_mid_shot_samples = 0
+    num_padded_samples = 0
     for sample_idx in range(delayed.shape[0]):
-        shot_idx = shots.index(int(sample_shots[sample_idx]))
+        shot = int(sample_shots[sample_idx])
+        shot_idx = shots.index(shot)
         start = int(sample_segment_idxs[sample_idx]) * segment_stride
+        num_real_steps = min(segment_length, shot_lengths[shot] - start)
+        # The buffer shifts once per real step, and not over the padded steps after the last one
+        shifts_before_step = np.minimum(np.arange(segment_length), num_real_steps - 1)
         # The buffer empties over delay_length steps, then the steps of the segment come out, each delay_length steps late
-        steps_before_clip = np.arange(start - delay_length, start - delay_length + segment_length)
+        steps_before_clip = start - delay_length + shifts_before_step
         steps_replayed = np.maximum(steps_before_clip, 0)
         np.testing.assert_allclose(delayed[sample_idx], inp[shot_idx, steps_replayed])
         num_mid_shot_samples += int(start >= delay_length)
+        num_padded_samples += int(num_real_steps < segment_length)
     assert num_mid_shot_samples >= 4
+    assert num_padded_samples >= 1
 
 
 def test_segmented_rollout_matches_whole_shot_rollout(output_dir):

@@ -65,7 +65,8 @@ class RtdMLP(eqx.Module, strict=True):
         Likewise `out_size` can also be a string `"scalar"`, in which case the
         output from the module will have shape `()`.
         """
-        dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32 if dtype is None else dtype
+        if dtype is None:
+            dtype = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
         keys = jax.random.split(key, depth + 1)
         layers = []
         if depth == 0:
