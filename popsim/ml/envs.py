@@ -30,6 +30,7 @@ def call_module_eval_env(env: "ModuleEvalEnv", env_input: ModuleEvalEnvInput, ma
 
     The output at time[i] is computed from the input sample i, and a NaN input takes the last sample before it.
     The simple Euler and discrete steppers call the module only at the sample times, with the sample of each time.
+    Both hold the state over the padded times at the end of a short segment, so the outputs there repeat the output of the last real time.
     The diffrax steppers pick the times of their steps and stages, so their inputs are interpolated linearly between the samples.
 
     Args:

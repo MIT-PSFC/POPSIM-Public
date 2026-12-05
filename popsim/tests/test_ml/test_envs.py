@@ -6,7 +6,7 @@ import pytest
 
 import popsim.ml.envs as envs
 from popsim.ml.utils import pad_time_with_epsilon
-from popsim.modules.module_examples import HybridExample, InputEcho, InputIntegrator
+from popsim.modules.module_examples import CallCounter, HybridExample, InputEcho, InputIntegrator
 from popsim.simulate import StepperType
 from popsim.tests.figures import COLOR_GIVEN, COLOR_REFERENCE, COLOR_RESULT, save_dark_figure
 from popsim.tests.input_alignment import InputIntegratorEnv, alignment_time_and_input, forward_euler_sum, input_alignment_figure
@@ -164,6 +164,20 @@ class InputEchoEnv(envs.ModuleEvalEnv):
     @staticmethod
     def create_inputs(inputs):
         return InputEcho.Inputs(u=inputs["u"])
+
+
+class CallCounterEnv(envs.ModuleEvalEnv):
+    """Env over the module that outputs how many calls advanced its state"""
+
+    module: CallCounter
+
+    @staticmethod
+    def create_state(observations, inputs):
+        return CallCounter.State(count=observations["count"])
+
+    @staticmethod
+    def create_inputs(inputs):
+        return CallCounter.Inputs(u=inputs["u"])
 
 
 DIFFRAX_STEPPERS = (StepperType.DIFFRAX_EULER, StepperType.DIFFRAX_TSIT5, StepperType.DIFFRAX_DOPRI5)
@@ -424,3 +438,59 @@ class TestEnvInputAlignment:
         echo = np.asarray(sol.ys["output"].echo)
         echo_expected = np.concatenate([input_real, np.full(num_padded, input_real[-1])])
         np.testing.assert_array_equal(echo, echo_expected)
+
+    @pytest.mark.parametrize("stepper", [StepperType.SIMPLE_EULER, StepperType.DISCRETE])
+    def test_env_holds_discrete_state_over_padded_tail(self, stepper, output_dir):
+        """Check that the steppers that step on the time base advance the state once per real step, and never over the padding.
+
+        The module counts the calls that advanced its state.
+        A whole sample counts every step, and a short sample stops at its last real time and repeats that output over the padding.
+        """
+        num_times = 16
+        num_real_short = 9
+        num_padded = num_times - num_real_short
+        time_one_sample = np.arange(num_times) * 1e-3
+        time_raw = np.tile(time_one_sample, (2, 1))
+        input_samples = np.ones((2, num_times))
+        time_raw[1, num_real_short:] = np.nan
+        input_samples[1, num_real_short:] = np.nan
+        time_raw_jax = jnp.asarray(time_raw)
+        time_padded = jax.vmap(pad_time_with_epsilon)(time_raw_jax)
+
+        env = CallCounterEnv(module=CallCounter(), stepper=stepper)
+        env_input = envs.ModuleEvalEnvInput(
+            initial_state={"count": jnp.zeros(2, dtype=int)}, inputs={"u": jnp.asarray(input_samples)}, time=time_padded
+        )
+        sol = jax.vmap(env)(env_input)
+        count = np.asarray(sol.ys["output"].count)
+
+        step_idxs = np.arange(num_times)
+        count_short_expected = np.minimum(step_idxs, num_real_short - 1)
+        count_expected = np.stack([step_idxs, count_short_expected])
+        count_stepped_over_padding = np.stack([step_idxs, step_idxs])
+
+        fig, axes = plt.subplots(1, 2, figsize=(15, 5), constrained_layout=True, sharey=True)
+        sample_titles = ["whole sample", f"short sample, {num_padded} padded steps"]
+        for sample_idx, ax in enumerate(axes):
+            ax.plot(
+                step_idxs,
+                count_stepped_over_padding[sample_idx],
+                color=COLOR_GIVEN,
+                linewidth=1,
+                linestyle="--",
+                label="count if every call advanced the state",
+            )
+            ax.plot(
+                step_idxs, count_expected[sample_idx], color=COLOR_REFERENCE, linewidth=5, alpha=0.5, label="real steps before each time"
+            )
+            ax.plot(step_idxs, count[sample_idx], "o", color=COLOR_RESULT, markersize=5, label="count the module reported")
+            if sample_idx == 1:
+                ax.axvspan(num_real_short - 0.5, num_times - 0.5, color=COLOR_GIVEN, alpha=0.12, label="padded steps")
+            ax.set_title(sample_titles[sample_idx])
+            ax.set_xlabel("step index")
+            ax.legend()
+        axes[0].set_ylabel("calls that advanced the state")
+        fig.suptitle(f"env, {stepper.name}: the state is held over the padded steps of a short sample")
+        save_dark_figure(fig, output_dir / f"held_state_{stepper.name}.png")
+
+        np.testing.assert_array_equal(count, count_expected)

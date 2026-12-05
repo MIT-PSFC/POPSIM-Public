@@ -219,3 +219,28 @@ class InputEcho(TimeDepModule):
         state_next = InputEcho.State(previous_input=inputs.u)
         out = InputEcho.Output(echo=inputs.u)
         return state_next, out
+
+
+class CallCounter(TimeDepModule):
+    """Output how many calls advanced the state before each call, carried as a discrete state"""
+
+    @chex.dataclass
+    class Config:
+        pass
+
+    @chex.dataclass
+    class State:
+        count: int = discrete_time_field()  # Discrete-time state variable, the calls that advanced the state so far
+
+    @chex.dataclass
+    class Inputs:
+        u: float
+
+    @chex.dataclass
+    class Output:
+        count: int
+
+    def __call__(self, state: "CallCounter.State", inputs: "CallCounter.Inputs") -> tuple["CallCounter.State", "CallCounter.Output"]:
+        state_next = CallCounter.State(count=state.count + 1)
+        out = CallCounter.Output(count=state.count)
+        return state_next, out

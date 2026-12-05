@@ -26,7 +26,7 @@ from popsim.sim_utils import (
     make_time_base,  # noqa: F401
 )
 from popsim.tree_util import get_instances_from_tree_leaves, tree_transpose
-from popsim.utils import time_epsilon
+from popsim.utils import steps_advance_time, time_epsilon
 from popsim.xarray_utils import (
     DEFAULT_SIM_DIM_NAME,
     DEFAULT_TIME_DIM_NAME,
@@ -310,9 +310,18 @@ def _simple_euler_simulate_uniform_timestep(module: TimeDepModule, sim_input: Si
     return outputs
 
 
+def _state_held_over_padding(advances, state_next: PyTree, state: PyTree) -> PyTree:
+    """state_next where the step advances time, else state, leaf by leaf"""
+    return jax.tree.map(lambda leaf_next, leaf_held: jnp.where(advances, leaf_next, leaf_held), state_next, state)
+
+
 @eqx.filter_jit
 def _simple_euler_simulate(module: TimeDepModule, sim_input: SimInput, record_state: bool = True) -> PyTree:
-    """Function for simulating a single case using Euler integration with non-uniform time steps."""
+    """Function for simulating a single case using Euler integration with non-uniform time steps.
+
+    The state, discrete fields included, is held over every step that does not advance time,
+    such as the padding steps of a forward-filled segment end, where every output repeats that of the last real time.
+    """
     # Watch out for cases where a big dt can cause numerical instability
     # Consider how Diffrax solves that issue by having a separate time-stepping timebase
     # and then interpolating to the output timebase.
@@ -322,11 +331,13 @@ def _simple_euler_simulate(module: TimeDepModule, sim_input: SimInput, record_st
         """Perform a single Euler step."""
         state = carry
         inputs_resolved = resolve_paths(sim_input.inputs, timing_info["ts"])
-        state_next, outputs = _single_step(module, state, inputs_resolved, timing_info["dts"], record_state=record_state)
+        state_stepped, outputs = _single_step(module, state, inputs_resolved, timing_info["dts"], record_state=record_state)
+        state_next = _state_held_over_padding(timing_info["advances"], state_stepped, state)
         return state_next, outputs
 
     dts_padded = jnp.concatenate([dts, jnp.array([time_epsilon(sim_input.time[0])])], axis=0)  # Pad dts to match time size.
-    timing_info = {"ts": sim_input.time, "dts": dts_padded}
+    advances = steps_advance_time(sim_input.time)
+    timing_info = {"ts": sim_input.time, "dts": dts_padded, "advances": advances}
     # xarray_jax.scan flattens the per-step outputs and unflattens the stacked
     # result with the time dimension prepended, keeping dims consistent with data.
     _, outputs = xarray_jax.scan(_step, sim_input.initial_state, dim=DEFAULT_TIME_DIM_NAME, xs=timing_info)
@@ -340,19 +351,22 @@ def _discrete_simulate(module: TimeDepModule, sim_input: SimInput, record_state:
     Nothing is integrated in time and the state is never partitioned,
     so the state can be any PyTree, such as the state of an external simulator that steps itself.
     The module is called once per time of sim_input, each call advancing the state to the next time.
-    That includes the times a dataloader forward-filled at the end of a short segment:
-    the module steps there too, and a time-integral loss weighs those steps by their epsilon width.
+    The state is held over every step that does not advance time, such as the padding steps of a forward-filled segment end.
+    The module is still called there, on the state and inputs of the last real time, so every output repeats that of the last real time.
     """
 
-    def _step(carry, t):
+    def _step(carry, timing_info):
         """Perform a single step of the module."""
         state = carry
-        inputs_resolved = resolve_paths(sim_input.inputs, t)
-        state_next, out = module(state, inputs_resolved)
+        inputs_resolved = resolve_paths(sim_input.inputs, timing_info["ts"])
+        state_stepped, out = module(state, inputs_resolved)
+        state_next = _state_held_over_padding(timing_info["advances"], state_stepped, state)
         outputs = generate_save_output(state, inputs_resolved, out, record_state=record_state)
         return state_next, outputs
 
-    _, outputs = xarray_jax.scan(_step, sim_input.initial_state, dim=DEFAULT_TIME_DIM_NAME, xs=sim_input.time)
+    advances = steps_advance_time(sim_input.time)
+    timing_info = {"ts": sim_input.time, "advances": advances}
+    _, outputs = xarray_jax.scan(_step, sim_input.initial_state, dim=DEFAULT_TIME_DIM_NAME, xs=timing_info)
     return outputs
 
 

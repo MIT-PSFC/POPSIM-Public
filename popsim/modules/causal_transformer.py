@@ -12,12 +12,10 @@ from popsim.ml.dataloading import DataLoader
 from popsim.ml.flattener import VariableFlattener
 from popsim.modules.linear_autoencoder import choose_n_latent
 from popsim.norm_data import ScalingType
-from popsim.utils import time_epsilon
+from popsim.utils import steps_advance_time
 
 MIN_D_MODEL = 8
 MAX_D_MODEL = 128
-# Forward-filled padding at the end of a segment gets times that grow by one ulp per step.
-PADDING_ULP_FACTOR = 2.0
 
 
 def mask_valid_steps(time: Array) -> Array:
@@ -25,9 +23,8 @@ def mask_valid_steps(time: Array) -> Array:
 
     Step 0 has nothing to predict from.
     """
-    dt = jnp.diff(time)
-    mask_padded = dt <= PADDING_ULP_FACTOR * time_epsilon(time[:-1])
-    return jnp.concatenate([jnp.array([False]), ~mask_padded])
+    advances = steps_advance_time(time)
+    return jnp.concatenate([jnp.array([False]), advances[:-1]])
 
 
 class CausalAttentionBlock(eqx.Module):
