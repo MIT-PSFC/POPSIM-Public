@@ -15,6 +15,7 @@ absl_logging.set_verbosity(absl_logging.ERROR)
 warnings.filterwarnings("ignore", message=".*could not be identified as a temporary checkpoint path.*")
 
 from popsim.ml import DataLoader, Trainer
+from popsim.ml.grad_clipping import clip_by_running_norm
 from popsim.ml.loggers import NullLogger, WandbLogger
 from popsim.ml.train_config import TrainConfig, load_dict
 from popsim.ml.train_run_builder import TrainRunBuilder
@@ -163,6 +164,14 @@ def build_train_run(training_config: TrainConfig) -> tuple[Trainer, DataLoader, 
     _run_train trains on them, and a caller restoring a trained run restores the trainer's checkpoint instead.
     """
     loguru.logger.info(f"Building training run for {training_config.project}")
+    # Built first, so settings it refuses raise before the data is loaded
+    grad_clip = None
+    if training_config.grad_clip_ratio is not None:
+        grad_clip = clip_by_running_norm(
+            window_steps=training_config.grad_clip_window_steps,
+            max_ratio=training_config.grad_clip_ratio,
+            min_norms=training_config.grad_clip_min_norms,
+        )
     train_run_builder = get_train_run_builder_class(training_config.train_run_builder)
     data_train_run_builder = get_data_train_run_builder_class(training_config.train_run_builder, training_config.dataloader_config)
     loguru.logger.info("Loading the dataset and creating dataloaders...")
@@ -177,7 +186,6 @@ def build_train_run(training_config: TrainConfig) -> tuple[Trainer, DataLoader, 
     optimizer = train_run_builder.get_optimizer(optimizer_config)
     loguru.logger.info("Building the trainer...")
     trainable_getter = train_run_builder.get_trainable_getter(training_config.model_init_config)
-    grad_clip = train_run_builder.get_grad_clip(optimizer_config)
     trainer = Trainer(
         model=model,
         loss_fn=loss_fn,

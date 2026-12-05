@@ -18,6 +18,9 @@ class TrainConfig(BaseModel):
     patience: int | None = None  # Number of validation steps with no improvement before early stopping. If None, no early stopping.
     min_relative_improvement: NonNegativeFloat = 0.0  # Early stopping counts a val loss as better only past this fraction of the best.
     ema_horizon_epochs: PositiveFloat | None = None  # Horizon in epochs of the validated and saved weight average. If None, no averaging.
+    grad_clip_ratio: PositiveFloat | None = None  # clip_by_running_norm max_ratio, above 1. If None, no clipping
+    grad_clip_window_steps: PositiveInt = 50  # clip_by_running_norm window_steps
+    grad_clip_min_norms: PositiveInt = 10  # clip_by_running_norm min_norms, at most grad_clip_window_steps
     dataloader_config: dict  # Configuration dictionary for building the dataloaders.
     model_init_config: dict  # Configuration dictionary for initializing the model.
     loss_config: dict  # Configuration dictionary used to initialize the loss function.
