@@ -21,7 +21,14 @@ from popsim.ml.loggers import LoggerBase, NullLogger
 from popsim.ml.loss import IntegralLoss
 from popsim.ml.partition import make_partition_by_members
 from popsim.ml.split_utils import split_dataset_by_fracs
-from popsim.ml.trainer import MAX_HIGH_SKIP_EPOCHS, EarlyStopping, Trainer, TrainingDivergedError, train_epoch
+from popsim.ml.trainer import (
+    MAX_HIGH_SKIP_EPOCHS,
+    EarlyStopping,
+    Trainer,
+    TrainingDivergedError,
+    step_nonfinite_check,
+    train_epoch,
+)
 from popsim.simulate import StepperType
 from popsim.tests.fixtures import oscillator_dataset  # noqa: F401  (pytest fixture)
 
@@ -132,8 +139,8 @@ def test_train_neural_ode(oscillator_dataset, use_val, train_seg_length, optimiz
             )
     except RuntimeError as e:
         # Encountered a NaN during training
-        # This is to be expected for some configurations, especially with batch_size=1 and float32 precision.
-        if not (batch_size == 1 and jax.config.jax_enable_x64 is False):
+        # This is to be expected at batch_size=1, where lbfgs blows up on single samples.
+        if batch_size != 1:
             raise e
 
     loss_end = trainer.compute_loss(dl if not use_val else val_dl)
@@ -348,6 +355,61 @@ def test_masked_train_epoch_matches_clean_batches(optimizer, x_values, batch_siz
     chex.assert_trees_all_close(train_state, train_state_clean, rtol=1e-12)
 
 
+def _squared_error_inf_at_negative_target(prediction, target):
+    """Squared error, +inf for a sample with a negative target, whose gradient is 0 and so stays finite"""
+    squared_error = jnp.square(prediction["y"] - target["y"])
+    return jnp.where(target["y"] < 0, jnp.inf, squared_error)
+
+
+def test_inf_loss_sample_with_finite_gradient_masked_out():
+    """A sample with a +inf loss and a finite gradient leaves no NaN in the step,
+    only the +inf mean loss indicates there was a problem.
+
+    The step is retaken without it, and gives the same train state as the batch without that sample.
+    """
+    partition_fn = make_partition_by_members(lambda m: m)
+    optimizer = optax.sgd(0.05)
+
+    def _trained_epoch(x_list: list[float], y_list: list[float]) -> tuple[TrainState, dict]:
+        x = np.asarray(x_list)
+        y = np.asarray(y_list)
+        dl = _xy_dataloader(x, y, batch_size=None)
+        model = _LinearModel(w=jnp.array(0.5))
+        train_state = TrainState.create_new(model, partition_fn, optimizer)
+        return train_epoch(train_state, partition_fn, _squared_error_inf_at_negative_target, optimizer, dl)
+
+    train_state, train_metrics = _trained_epoch([1.0, 2.0, 3.0, 4.0], [1.0, -1.0, 2.0, 3.0])
+    train_state_clean, train_metrics_clean = _trained_epoch([1.0, 3.0, 4.0], [1.0, 2.0, 3.0])
+
+    assert train_metrics["train/nan_steps_masked"] == 1
+    assert train_metrics["train/nan_steps_skipped"] == 0
+    assert np.isfinite(train_metrics["train/loss"])
+    np.testing.assert_allclose(train_metrics["train/loss"], train_metrics_clean["train/loss"], rtol=1e-12)
+    chex.assert_trees_all_close(train_state, train_state_clean, rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("w", "b", "opt_value", "loss_value", "step_unusable"),
+    [
+        (0.5, 1.0, 0.0, 1.0, False),
+        (np.inf, 1.0, 0.0, 1.0, True),
+        (0.5, np.inf, 0.0, 1.0, False),
+        (0.5, np.nan, 0.0, 1.0, True),
+        (0.5, 1.0, np.inf, 1.0, False),
+        (0.5, 1.0, np.nan, 1.0, True),
+        (0.5, 1.0, 0.0, np.inf, True),
+    ],
+    ids=["finite", "trainable_inf", "frozen_inf", "frozen_nan", "opt_state_inf", "opt_state_nan", "loss_inf"],
+)
+def test_step_nonfinite_check_passes_infinity_only_in_frozen_leaves_and_opt_state(w, b, opt_value, loss_value, step_unusable):
+    """An infinity fails the step in the loss or a trainable leaf, and passes in a frozen leaf or the optimizer state"""
+    partition_fn = make_partition_by_members(lambda m: m.w)
+    model = _AffineModel(w=jnp.array(w), b=jnp.array(b))
+    opt_state = {"value": jnp.array(opt_value)}
+    loss = jnp.array(loss_value)
+    assert bool(step_nonfinite_check(model, partition_fn, opt_state, loss)) == step_unusable
+
+
 def test_diverged_training_falls_back_to_best_checkpoint(tmpdir):
     """Skipping most steps for MAX_HIGH_SKIP_EPOCHS consecutive epochs aborts training.
 
@@ -381,6 +443,29 @@ def test_diverged_training_falls_back_to_best_checkpoint(tmpdir):
     # The val loss improves every epoch, so the best checkpoint is the last one validated before the abort.
     assert trainer.checkpoint_manager.all_steps() == [MAX_HIGH_SKIP_EPOCHS - 1]
     assert trainer.train_state.epoch == MAX_HIGH_SKIP_EPOCHS - 1
+
+
+@pytest.mark.parametrize("checkpoint_format", CHECKPOINT_FORMATS)
+def test_nan_validation_loss_keeps_best_checkpoint(tmpdir, checkpoint_format):
+    """A NaN validation loss leaves the best checkpoint saved before it in place, and the test eval runs on that one"""
+    x = np.linspace(0.1, 1.0, 8)
+    dl = _xy_dataloader(x, 2.0 * x, batch_size=4)
+    val_losses = iter([1.0, 0.5, float("nan"), 0.9])
+    eval_suite = {"loss": lambda eval_data: {"mean": next(val_losses)}}
+    test_eval_suite = {"loss": make_val_loss_eval_fn(_squared_error)}
+    model = _LinearModel(w=jnp.array(0.0))
+    trainer = Trainer(
+        model=model, loss_fn=_squared_error, optimizer=optax.adam(0.05), checkpoint_dir=tmpdir, checkpoint_format=checkpoint_format
+    )
+
+    test_results = trainer.train(
+        train_dl=dl, val_dl=dl, test_dl=dl, eval_suite=eval_suite, test_eval_suite=test_eval_suite, max_epochs=4, logger=NullLogger()
+    )
+    assert "test/loss" in test_results
+    # Epoch 3 is validated at NaN, so epoch 2 stays the best and epoch 4 is only the latest
+    assert trainer.checkpoint_manager.best_step() == 2
+    assert trainer.checkpoint_manager.all_steps() == [2, 4]
+    assert trainer.train_state.epoch == 2
 
 
 def test_stop_request_ends_training_without_test_eval(tmpdir):

@@ -26,7 +26,7 @@ from popsim.modules.profile_predictor.module import Outputs as ProfilePredictorO
 from popsim.modules.transport_predictor.module import TransportPredictor, TransportPredictorEnv
 from popsim.simulate import StepperType
 from popsim.tests.fixtures import load_cmod_test_dataset
-from popsim.tree_util import any_nans
+from popsim.tree_util import any_nonfinite
 from popsim.utils import time_epsilon
 
 
@@ -291,8 +291,8 @@ def check_batches(dl, model, instantaneous_loss_fn):
     for i, batch in enumerate(dl):
         inputs, targets = batch.get_inputs_and_targets()
 
-        assert not any_nans(inputs), f"NaNs found in inputs in batch {i}"
-        assert not any_nans(targets), f"NaNs found in targets in batch {i}"
+        assert not any_nonfinite(inputs), f"NaN or Inf found in inputs in batch {i}"
+        assert not any_nonfinite(targets), f"NaN or Inf found in targets in batch {i}"
 
         batch_losses = batched_model_eval_and_loss(
             model=model, loss_fn=loss_fn, inputs=inputs, targets=targets
@@ -521,15 +521,15 @@ def test_batching_intermittent_nans():
 def test_ffill_eot_padding():
     ds_even = create_variable_length_dataset(num_shots=4)
     ds_padded = ffill_end_of_time_padding(ds_even, time_coord="time", time_dim="time_idx")
-    assert not any_nans(ds_padded["time"].values), "Time coordinate still has NaNs after forward-filling"
+    assert not any_nonfinite(ds_padded["time"].values), "Time coordinate still has a NaN or Inf after forward-filling"
 
     ds_ragged_0D = create_variable_length_dataset(num_shots=4, shadowed_inputs=True)
     ds_padded_0D = ffill_end_of_time_padding(ds_ragged_0D, time_coord="time", time_dim="time_idx")
-    assert not any_nans(ds_padded_0D["time"].values), "Time coordinate still has NaNs after forward-filling"
+    assert not any_nonfinite(ds_padded_0D["time"].values), "Time coordinate still has a NaN or Inf after forward-filling"
 
     ds_ragged_1D = create_variable_length_dataset(num_shots=4, shadowed_1D_targets=True)
     ds_padded_1D = ffill_end_of_time_padding(ds_ragged_1D, time_coord="time", time_dim="time_idx")
-    assert not any_nans(ds_padded_1D["time"].values), "Time coordinate still has NaNs after forward-filling"
+    assert not any_nonfinite(ds_padded_1D["time"].values), "Time coordinate still has a NaN or Inf after forward-filling"
 
 def test_force_drop_cmod():
     ds = load_cmod_test_dataset()
@@ -565,5 +565,5 @@ def test_force_drop_cmod():
         for batch in dl:
             inputs, targets = batch.get_inputs_and_targets()
 
-            assert not any_nans(inputs), f"NaNs found in inputs with drop_nans={drop_nans}"
-            assert not any_nans(targets), f"NaNs found in targets with drop_nans={drop_nans}"
+            assert not any_nonfinite(inputs), f"NaN or Inf found in inputs with drop_nans={drop_nans}"
+            assert not any_nonfinite(targets), f"NaN or Inf found in targets with drop_nans={drop_nans}"

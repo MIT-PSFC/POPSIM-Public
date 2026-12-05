@@ -128,20 +128,24 @@ def test_leaves_as_array():
 class EmptyDataclass:
     pass
 
-@pytest.mark.parametrize("tree, has_nans", [
-    ({"a": jnp.array([1.0, 2.0, 3.0]), "b": jnp.array([4.0, 5.0, 6.0])}, False),
-    ({"a": jnp.array([1.0, jnp.nan, 3.0]), "b": jnp.array([4.0, 5.0, 6.0])}, True),
-    (jnp.array([1.0, 2.0, 3.0]), False),
-    (jnp.array([1.0, jnp.nan, 3.0]), True),
-    (jnp.array([]), False),  # Empty array
-    ({}, False),  # Empty dict
-    ((), False),  # Empty tuple
-    (EmptyDataclass(), False),  # Empty dataclass
-    ((jax.jit(lambda x: x + 1.0), jnp.array([1.0, 2.0])), False) # Tuple with a function
+@pytest.mark.parametrize("tree, has_nans, has_infs", [
+    ({"a": jnp.array([1.0, 2.0, 3.0]), "b": jnp.array([4.0, 5.0, 6.0])}, False, False),
+    ({"a": jnp.array([1.0, jnp.nan, 3.0]), "b": jnp.array([4.0, 5.0, 6.0])}, True, False),
+    ({"a": jnp.array([1.0, 2.0, 3.0]), "b": jnp.array([4.0, -jnp.inf, 6.0])}, False, True),
+    ({"a": jnp.array([1.0, jnp.nan, 3.0]), "b": jnp.array([4.0, jnp.inf, 6.0])}, True, True),
+    (jnp.array([1.0, 2.0, 3.0]), False, False),
+    (jnp.array([1.0, jnp.nan, 3.0]), True, False),
+    (jnp.array([1.0, jnp.inf, 3.0]), False, True),
+    ({"count": jnp.array([1, 2]), "flag": jnp.array([True, False]), "scale": 2.0}, False, False),  # Leaves that are not float arrays
+    (jnp.array([]), False, False),  # Empty array
+    ({}, False, False),  # Empty dict
+    ((), False, False),  # Empty tuple
+    (EmptyDataclass(), False, False),  # Empty dataclass
+    ((jax.jit(lambda x: x + 1.0), jnp.array([1.0, 2.0])), False, False) # Tuple with a function
 ])
-def test_any_nans_and_no_nans(tree, has_nans):
-    assert tree_util.any_nans(tree) == has_nans
-    assert tree_util.no_nans(tree) == (not has_nans)
+def test_any_nonfinite_flags_nan_and_inf_or_nan_alone(tree, has_nans, has_infs):
+    assert tree_util.any_nonfinite(tree) == (has_nans or has_infs)
+    assert tree_util.any_nonfinite(tree, nan_only=True) == has_nans
 
 
 def test_tree_transpose_xarray():

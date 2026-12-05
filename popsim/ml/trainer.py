@@ -37,13 +37,21 @@ from popsim.ml.eval import (
 from popsim.ml.loggers import ConsoleLogger, LoggerBase
 from popsim.ml.loss import IntegralLoss, LossFunction
 from popsim.ml.partition import PartitionFn, make_partition_by_members
-from popsim.tree_util import any_nans
+from popsim.tree_util import any_nonfinite
 
 
 @eqx.filter_jit
-def step_nan_check(model, opt_state, loss_value):
-    """Check for NaN values in the model, optimizer state, or loss value."""
-    return any_nans((model, opt_state, loss_value))
+def step_nonfinite_check(model: TrainableModel, partition_fn: PartitionFn, opt_state: optax.OptState, loss_value: Array) -> Array:
+    """Check whether a train step left the model, the optimizer state, or the loss unusable.
+
+    A NaN anywhere counts, and an infinity in the loss or in the trainable leaves of the model.
+    An infinity elsewhere is not a failure:
+    a frozen leaf may hold one as a bound, and an optax line search starts the value in its state at infinity.
+    """
+    trainable, _ = partition_fn(model)
+    loss_or_trainable_nonfinite = any_nonfinite((loss_value, trainable))
+    model_or_opt_state_nan = any_nonfinite((model, opt_state), nan_only=True)
+    return jnp.logical_or(loss_or_trainable_nonfinite, model_or_opt_state_nan)
 
 
 # NaN recovery policy for train steps that produce non-finite values.
@@ -61,7 +69,7 @@ MAX_HIGH_SKIP_EPOCHS = 3
 class TrainingDivergedError(RuntimeError):
     """Train steps keep producing NaN/Inf and masking the bad samples cannot recover them.
 
-    Distinct from data errors (NaN inputs or targets).
+    Distinct from data errors (NaN or Inf inputs or targets).
     Trainer.train catches it and falls back to the best checkpoint for the test eval,
     or re-raises when no best checkpoint exists yet.
     """
@@ -148,7 +156,7 @@ def train_step(
     # Apply the updates to the trainable part of the model.
     trainable = eqx.apply_updates(trainable, model_updates)
 
-    # A convex combination of two finite trees, so a step that passes the NaN check keeps the average finite too.
+    # A convex combination of two finite trees, so a step that passes the non-finite check keeps the average finite too.
     if averaged_trainable is not None:
         averaged_trainable = optax.incremental_update(trainable, averaged_trainable, average_step_size)
 
@@ -237,7 +245,7 @@ def _retry_step_without_nonfinite_samples(
         average_step_size,
     )
     model, opt_state, loss_value, _, averaged_trainable, grad_norm, clip_scale = jax.block_until_ready(step_outputs)
-    if step_nan_check(model, opt_state, loss_value):
+    if step_nonfinite_check(model, partition_fn, opt_state, loss_value):
         if verbose:
             loguru.logger.warning(
                 "Masked retry at step {} (epoch {}) still produced NaN/Inf, skipping optimizer update.",
@@ -288,10 +296,12 @@ def train_epoch(
     for batch in train_dl:
         tstart_prep = time.time()
         inputs, targets = batch.get_inputs_and_targets()
-        if any_nans(inputs):
-            raise RuntimeError("NaN values found in inputs. Training cannot continue.")
-        if any_nans(targets):
-            raise RuntimeError("NaN values found in targets, this will cause further NaNs on backpropagation. Training cannot continue.")
+        if any_nonfinite(inputs):
+            raise RuntimeError("NaN or Inf values found in inputs. Training cannot continue.")
+        if any_nonfinite(targets):
+            raise RuntimeError(
+                "NaN or Inf values found in targets, this will cause further NaNs on backpropagation. Training cannot continue."
+            )
         # Padded rows repeat the last real sample, mask them so they add no extra weight.
         n_batch = len(batch)
         mask_valid = np.arange(n_batch) < n_batch - batch.n_padded
@@ -318,7 +328,7 @@ def train_epoch(
         )
         model, opt_state, loss_value, sample_losses, averaged_trainable, grad_norm, clip_scale = jax.block_until_ready(step_outputs)
 
-        if step_nan_check(model, opt_state, loss_value):
+        if step_nonfinite_check(model, partition_fn, opt_state, loss_value):
             # Retry without the non-finite samples so the rest of the batch still trains,
             # or skip the step and keep the last good params and optimizer state.
             n_nan_events += 1
@@ -532,6 +542,8 @@ class Trainer:
         Validation, checkpoint ranking and the test eval all use eval_model, the weight average when the trainer averages.
         If training diverges (TrainingDivergedError), the test eval runs on the best checkpoint instead.
         The error is re-raised when no best checkpoint exists yet.
+        A NaN or infinite validation loss never ranks its checkpoint,
+        so a run without one finite validation loss has no best checkpoint and its test eval raises FileNotFoundError.
 
         Args:
             train_dl (DataLoader): DataLoader for training the model.
@@ -692,7 +704,7 @@ class Trainer:
         logger.log(epoch_train_metrics)
 
     def _save_checkpoint(self, val_loss_mean: float | None):
-        """Save the current train state, ranked by val_loss_mean, or kept only as the latest when it is None."""
+        """Save the current train state, ranked by val_loss_mean, or kept only as the latest when it is None or non-finite"""
         if self.checkpoint_manager:
             early_stopping_state = self.early_stopping.state() if self.early_stopping is not None else None
             save_train_state(

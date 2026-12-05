@@ -206,34 +206,31 @@ def get_key(key: tu.SequenceKey | tu.DictKey | tu.GetAttrKey | tu.FlattenedIndex
         raise ValueError(f"Key type {type(key)} not recognized.")
 
 
-def no_nans(tree: PyTree[ArrayLike]) -> bool:
-    """Check for any NaNs in a PyTree's leaves.
+def any_nonfinite(tree: PyTree[typing.Any], nan_only: bool = False) -> Array:
+    """Check for any NaN or infinity in the array-like leaves of a PyTree.
 
     Args:
-        tree (PyTree[ArrayLike]): the tree to check.
+        tree (PyTree[typing.Any]): the tree to check.
+        nan_only (bool, optional): whether an infinity passes, so only a NaN counts. Defaults to False.
 
     Returns:
-        bool: whether any NaNs are present.
+        Array: scalar bool, whether any NaN or infinity is present, or any NaN with nan_only.
     """
     # Work on flat leaves only: both mapping to scalars and eqx.filter would rebuild
     # xarray types with changed leaves (scalars or None placeholders), which fails
     # xarray_jax's dims-vs-shape and coordinate-size validation on unflatten.
     leaves = [x for x in jax.tree.leaves(tree) if eqx.is_array_like(x)]
-    not_nan = [jnp.all(jnp.logical_not(jnp.isnan(x))) for x in leaves]
-
-    return jnp.all(jnp.array(not_nan))
-
-
-def any_nans(tree: PyTree[typing.Any]) -> bool:
-    """Check for any NaNs in a PyTree's leaves.
-
-    Args:
-        tree (PyTree[typing.Any]): the tree to check.
-
-    Returns:
-        bool: whether any NaNs are present.
-    """
-    return jnp.logical_not(no_nans(tree))
+    leaves_flagged = []
+    for leaf in leaves:
+        if nan_only:
+            mask_flagged = jnp.isnan(leaf)
+        else:
+            mask_finite = jnp.isfinite(leaf)
+            mask_flagged = jnp.logical_not(mask_finite)
+        leaf_flagged = jnp.any(mask_flagged)
+        leaves_flagged.append(leaf_flagged)
+    leaves_flagged_array = jnp.array(leaves_flagged, dtype=bool)
+    return jnp.any(leaves_flagged_array)
 
 
 def keypath_to_string(keypath: tuple[ptypes.PyTreeKey]) -> str:
