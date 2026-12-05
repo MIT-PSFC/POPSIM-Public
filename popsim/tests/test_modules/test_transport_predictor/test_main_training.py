@@ -11,7 +11,7 @@ def test_oneshot_training():
     # Test training for the primary module and all submodules at once
     TEST_CONFIG = BASE_CONFIG.model_copy(
         update={
-            "name": f"test_transport_predictor",
+            "project": "test_transport_predictor",
             "max_epochs": 2,
             "epochs_per_val": 1,
             "dataloader_config": {

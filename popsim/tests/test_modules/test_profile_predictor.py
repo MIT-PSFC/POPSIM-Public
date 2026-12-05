@@ -38,5 +38,5 @@ def test_train():
     config = DUMMY_CONFIG.copy()
     config["max_epochs"] = 10
     config["epochs_per_val"] = 5
-    config["debug"] = True
+    config["dataloader_config"] = DUMMY_CONFIG["dataloader_config"] | {"debug": True}
     launch_train(config, use_wandb=False)

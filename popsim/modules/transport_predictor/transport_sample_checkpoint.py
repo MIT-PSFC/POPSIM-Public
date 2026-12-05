@@ -53,7 +53,6 @@ def setup_main_config(dataset: str) -> TrainConfig:
     # Point the base config to the sample transport dataset
     transport_predictor_config = BASE_CONFIG.model_copy(
         update={
-            "debug": False,
             "max_epochs": MAX_EPOCHS,
             "epochs_per_val": EPOCHS_PER_VAL,
             "checkpoint_dir": os.path.join(CHECKPOINT_DIR_BASE, dataset, "transport_predictor"),

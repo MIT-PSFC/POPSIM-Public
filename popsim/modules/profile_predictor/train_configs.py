@@ -49,10 +49,10 @@ DUMMY_CONFIG = {
 }
 
 
-# TCV_CONFIG is a copy of DUMMY_CONFIG with the "project" and "ds" fields changed
+# TCV_CONFIG is a copy of DUMMY_CONFIG with the project, the dataset, and the test eval suite changed
 TCV_CONFIG = DUMMY_CONFIG.copy()
 TCV_CONFIG["project"] = "tcv_profile_predictor"
-TCV_CONFIG["ds"] = "tcv"
+TCV_CONFIG["dataloader_config"] = DUMMY_CONFIG["dataloader_config"] | {"ds": "tcv"}
 TCV_CONFIG["test_eval_suite_config"] = {
     "device": "tcv",
 }
