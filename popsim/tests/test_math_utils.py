@@ -3,7 +3,7 @@ import jax
 import jax.numpy as jnp
 import pytest
 
-from popsim.math_utils import inverse_signed_log, safe_log, signed_log, smooth_clamp, soft_clip
+from popsim.math_utils import identity_clamp, inverse_signed_log, safe_log, signed_log, smooth_clamp, soft_clip
 
 
 def test_normal_log_nan_issue():
@@ -135,3 +135,68 @@ def test_smooth_clamp_is_identity_far_from_bounds(dtype):
     x_clamped = smooth_clamp(x, 0.0, 100.0, 1.0, 1.0)
     rtol = 10 * jnp.finfo(dtype).eps
     assert jnp.allclose(x_clamped, x, rtol=rtol, atol=0.0)
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+@pytest.mark.parametrize(
+    "min_value, max_value, min_width, max_width",
+    [
+        (0.0, 100.0, 1.0, 1.0),
+        # The widths fill the range, so the two knees meet
+        (-1.0, 1.0, 0.5, 1.5),
+        (1e-3, 0.8, 1e-3, 0.08),
+    ],
+)
+def test_identity_clamp_bounds(min_value, max_value, min_width, max_width, dtype):
+    """The output never leaves [min_value, max_value], never decreases, and has finite gradients, even far outside the range."""
+    x_range = max_value - min_value
+    x = jnp.linspace(min_value - 1e3 * x_range, max_value + 1e3 * x_range, 100001, dtype=dtype)
+    x_clamped = identity_clamp(x, min_value, max_value, min_width, max_width)
+    assert x_clamped.dtype == dtype
+    assert jnp.all(x_clamped >= min_value)
+    assert jnp.all(x_clamped <= max_value)
+    x_clamped_steps = jnp.diff(x_clamped)
+    assert jnp.all(x_clamped_steps >= 0)
+
+    grad_fn = jax.grad(identity_clamp)
+    grads = jax.vmap(grad_fn, in_axes=(0, None, None, None, None))(x, min_value, max_value, min_width, max_width)
+    assert jnp.all(jnp.isfinite(grads))
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_identity_clamp_identity_between_knees(dtype):
+    """From one knee to the other, both included, the output is x itself and the slope is 1."""
+    min_value, max_value, min_width, max_width = -40.0, 40.0, 8.0, 4.0
+    x = jnp.linspace(min_value + min_width, max_value - max_width, 1001, dtype=dtype)
+    x_clamped = identity_clamp(x, min_value, max_value, min_width, max_width)
+    assert jnp.array_equal(x_clamped, x)
+
+    grad_fn = jax.grad(identity_clamp)
+    grads = jax.vmap(grad_fn, in_axes=(0, None, None, None, None))(x, min_value, max_value, min_width, max_width)
+    assert jnp.array_equal(grads, jnp.ones_like(x))
+
+
+def test_identity_clamp_tails_decay_from_knees():
+    """Past a knee the distance to the bound and the slope both fall as exp(-overshoot / width), from the width and from 1 at the knee."""
+    min_value, max_value, min_width, max_width = -40.0, 40.0, 8.0, 4.0
+    # Overshoots in widths: just past the knee, at the bound, and far beyond it
+    overshoot_widths = jnp.array([1e-9, 0.5, 1.0, 5.0, 30.0], dtype=jnp.float64)
+    # The distance to a bound is a difference of values near 40, so it is compared to the rounding of that difference,
+    # 30 times below the distance at the farthest overshoot
+    distance_atol = 1e-14
+    decay = jnp.exp(-overshoot_widths)
+    grad_fn = jax.grad(identity_clamp)
+
+    x_above = max_value - max_width + overshoot_widths * max_width
+    above_clamped = identity_clamp(x_above, min_value, max_value, min_width, max_width)
+    above_grads = jax.vmap(grad_fn, in_axes=(0, None, None, None, None))(x_above, min_value, max_value, min_width, max_width)
+    assert jnp.allclose(max_value - above_clamped, max_width * decay, rtol=1e-6, atol=distance_atol)
+    assert jnp.allclose(above_grads, decay, rtol=1e-6, atol=0.0)
+
+    x_below = min_value + min_width - overshoot_widths * min_width
+    below_clamped = identity_clamp(x_below, min_value, max_value, min_width, max_width)
+    below_grads = jax.vmap(grad_fn, in_axes=(0, None, None, None, None))(x_below, min_value, max_value, min_width, max_width)
+    assert jnp.allclose(below_clamped - min_value, min_width * decay, rtol=1e-6, atol=distance_atol)
+    assert jnp.allclose(below_grads, decay, rtol=1e-6, atol=0.0)
+    assert jnp.all(above_grads > 0)
+    assert jnp.all(below_grads > 0)

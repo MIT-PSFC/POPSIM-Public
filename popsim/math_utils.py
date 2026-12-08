@@ -71,7 +71,7 @@ def soft_clip(x: ArrayLike, min_value: ArrayLike, max_value: ArrayLike, sharpnes
 def smooth_clamp(x: ArrayLike, min_value: ArrayLike, max_value: ArrayLike, min_width: float, max_width: float) -> ArrayLike:
     """A smooth alternative to clipping built from two softplus ramps, bounded to [min_value, max_value].
 
-    Away from the bounds the output follows x,
+    Away from the bounds the output follows x (closely but not exactly),
     deviating by roughly width * exp(-distance / width) near each bound.
     A larger width smooths more gradually but bends more of the range of x.
     Requires max_value > min_value.
@@ -98,6 +98,42 @@ def smooth_clamp(x: ArrayLike, min_value: ArrayLike, max_value: ArrayLike, min_w
     scaled_distance_above_min = (x_upper_clamped - min_value) / min_width
     ramp_above_min = jax.nn.softplus(scaled_distance_above_min)
     x_clamped = min_value + min_width * ramp_above_min
+    return x_clamped
+
+
+def identity_clamp(x: ArrayLike, min_value: ArrayLike, max_value: ArrayLike, min_width: float, max_width: float) -> ArrayLike:
+    """A smooth alternative to clipping that returns x unchanged in its interior, bounded to [min_value, max_value].
+
+    Between the knees min_value + min_width and max_value - max_width the output is exactly x.
+    Past the upper knee it approaches max_value as max_value - max_width * exp(-overshoot / max_width),
+    with overshoot the distance of x past the knee, and the lower knee mirrors it.
+    The gradient is 1 at each knee and exp(-overshoot / width) past it, so it is continuous,
+    and positive until it underflows far past a bound.
+    smooth_clamp bends the whole range slightly, this bends only the outer width at each bound.
+    Requires min_width > 0 and max_width > 0, a zero width gives a NaN gradient everywhere,
+    and max_value - min_value >= min_width + max_width, so that the knees do not cross.
+
+    Args:
+        x (ArrayLike): the value(s) to be clamped.
+        min_value (ArrayLike): the minimum value(s) to clamp to.
+        max_value (ArrayLike): the maximum value(s) to clamp to.
+        min_width (float): the distance from min_value to the lower knee.
+        max_width (float): the distance from the upper knee to max_value.
+
+    Returns:
+        ArrayLike: the clamped value(s).
+    """
+    lower_knee = min_value + min_width
+    upper_knee = max_value - max_width
+    # An overshoot is 0 on the near side of its knee, so the tail jnp.where discards there is finite, and so is its gradient
+    lower_overshoot = jnp.maximum(lower_knee - x, 0.0)
+    upper_overshoot = jnp.maximum(x - upper_knee, 0.0)
+    lower_decay = jnp.exp(-lower_overshoot / min_width)
+    upper_decay = jnp.exp(-upper_overshoot / max_width)
+    lower_tail = min_value + min_width * lower_decay
+    upper_tail = max_value - max_width * upper_decay
+    x_upper_clamped = jnp.where(x > upper_knee, upper_tail, x)
+    x_clamped = jnp.where(x < lower_knee, lower_tail, x_upper_clamped)
     return x_clamped
 
 
