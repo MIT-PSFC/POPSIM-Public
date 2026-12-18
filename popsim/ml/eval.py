@@ -158,7 +158,8 @@ def model_eval_and_loss(
     loss_fn: LossFunction,
     inputs: PyTree[Array],
     targets: PyTree[Array],
-) -> float:
+    return_output: bool = False,
+) -> float | tuple[float, PyTree[Array]]:
     """Run the model on the inputs and compute the loss. Supports POPSIM simulation modules and also time-independent modules.
 
     Args:
@@ -166,20 +167,25 @@ def model_eval_and_loss(
         loss_fn (LossFunction): the loss function to use.
         inputs (PyTree[Array]): the inputs to the model.
         targets (PyTree[Array]): the targets to compare the model output to in the loss function.
+        return_output (bool): also return the model output, a Python bool. Defaults to False.
 
     Returns:
-        float: the loss.
+        float | tuple[float, PyTree[Array]]: the loss, and with return_output the model output beside it
+            (of a ModuleEvalEnv everything its rollout saved, the ys of the solution).
     """
     if isinstance(model, ModuleEvalEnv):
         loss_fn = eqx.error_if(
             loss_fn, not isinstance(loss_fn, IntegralLoss), "When using a ModuleEvalEnv, the loss function must be an IntegralLoss."
         )
         # When using a ModuleEvalEnv, the loss function is an IntegralLoss, which requires special handling.
-        output: diffrax.Solution = model(inputs)
-        loss = loss_fn(output.ys["output"], targets, inputs.time)
+        solution: diffrax.Solution = model(inputs)
+        output = solution.ys
+        loss = loss_fn(output["output"], targets, inputs.time)
     else:
         output = model(inputs)
         loss = loss_fn(output, targets)
+    if return_output:
+        return loss, output
     return loss
 
 
@@ -188,7 +194,8 @@ def batched_model_eval_and_loss(
     loss_fn: LossFunction,
     inputs: PyTree[Array],
     targets: PyTree[Array],
-) -> Array:
+    return_outputs: bool = False,
+) -> Array | tuple[Array, PyTree[Array]]:
     """A thin vectorized wrapper around model_eval_and_loss that computes the loss for each sample in a batch.
 
     Args:
@@ -196,15 +203,14 @@ def batched_model_eval_and_loss(
         loss_fn (LossFunction): the loss function to use.
         inputs (PyTree[Array]): the inputs to the model.
         targets (PyTree[Array]): the targets to compare the model output to in the loss function.
+        return_outputs (bool): also return the model outputs, a Python bool. Defaults to False.
 
     Returns:
-        Array: the vector of losses for the samples.
+        Array | tuple[Array, PyTree[Array]]: the vector of losses for the samples,
+            and with return_outputs the model outputs beside it, the sample dim leading.
     """
-    losses = run_function_with_dim_removed(
-        model_eval_and_loss, (model, loss_fn, inputs, targets), DEFAULT_SAMPLE_DIM, in_axes=(None, None, 0, 0)
-    )
-
-    return losses
+    eval_and_loss = functools.partial(model_eval_and_loss, return_output=return_outputs)
+    return run_function_with_dim_removed(eval_and_loss, (model, loss_fn, inputs, targets), DEFAULT_SAMPLE_DIM, in_axes=(None, None, 0, 0))
 
 
 def masked_batch_loss(
@@ -214,7 +220,8 @@ def masked_batch_loss(
     inputs: PyTree[Array],
     targets: PyTree[Array],
     sample_mask: Array,
-) -> tuple[Array, Array]:
+    return_outputs: bool = False,
+) -> tuple[Array, Array] | tuple[Array, Array, PyTree[Array]]:
     """Mean batch loss over the samples where sample_mask is True, plus every per-sample loss.
 
     Masked-out samples add no loss and no gradient only while their own loss is finite,
@@ -229,14 +236,19 @@ def masked_batch_loss(
         targets (PyTree[Array]): the targets to compare the model output to in the loss function.
         sample_mask (Array): boolean vector over the sample dim, True = include the sample.
             Must have at least one True entry.
+        return_outputs (bool): also return the model outputs, a Python bool. Defaults to False.
 
     Returns:
-        tuple[Array, Array]: the masked mean loss and the vector of per-sample losses.
+        tuple[Array, Array] | tuple[Array, Array, PyTree[Array]]: the masked mean loss and the vector of per-sample losses,
+            and with return_outputs the model outputs of every sample, masked or not, with the sample dim leading.
     """
     model = eqx.combine(trainable, static)
-    sample_losses = batched_model_eval_and_loss(model, loss_fn, inputs, targets)
+    loss_values = batched_model_eval_and_loss(model, loss_fn, inputs, targets, return_outputs)
+    sample_losses = loss_values[0] if return_outputs else loss_values
     sample_weights = sample_mask.astype(sample_losses.dtype)
     masked_mean_loss = jnp.sum(sample_losses * sample_weights) / jnp.sum(sample_weights)
+    if return_outputs:
+        return masked_mean_loss, sample_losses, loss_values[1]
     return masked_mean_loss, sample_losses
 
 

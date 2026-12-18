@@ -124,28 +124,35 @@ def train_step(
     sample_mask: Array,
     averaged_trainable: PyTree | None = None,
     average_step_size: Array | None = None,
-) -> tuple[TrainableModel, optax.OptState, Array, Array, PyTree | None, Array, Array | None]:
+    return_outputs: bool = False,
+) -> tuple[TrainableModel, optax.OptState, Array, Array, PyTree | None, Array, Array | None, PyTree | None]:
     """Train the model for one step of SGD on the mean loss over the samples where sample_mask is True.
 
     sample_mask is always a boolean array over the batch, so padded and NaN-retry steps reuse one compilation.
     When averaged_trainable is given, the weight average moves average_step_size of the way to the new trainable leaves.
     Returns the new model, the new optimizer state, the masked mean loss, the per-sample losses, the new average (None without one),
     the global norm of the gradient before any clipping,
-    and the factor clip_by_running_norm multiplied the gradient by (None when the optimizer holds none).
+    the factor clip_by_running_norm multiplied the gradient by (None when the optimizer holds none),
+    and, with return_outputs, the outputs of the model the step started from on every sample of the batch (None without it).
+    return_outputs is a Python bool: a step without it passes no model output out of the loss.
     """
     # Partition the model into trainable and static parts.
     trainable, static = partition_fn(model)
 
-    def _masked_loss_and_sample_losses(_trainable: TrainableModel):
-        return masked_batch_loss(_trainable, static, loss_fn, inputs, targets, sample_mask)
+    def _masked_loss_and_sample_values(_trainable: TrainableModel):
+        # The masked mean loss, then the per-sample losses and, with return_outputs, the model outputs
+        loss_values = masked_batch_loss(_trainable, static, loss_fn, inputs, targets, sample_mask, return_outputs)
+        return loss_values[0], loss_values[1:]
 
     def _masked_loss(_trainable: TrainableModel):
-        masked_mean_loss, _ = _masked_loss_and_sample_losses(_trainable)
+        masked_mean_loss, _ = _masked_loss_and_sample_values(_trainable)
         return masked_mean_loss
 
     # Compute the loss value and the gradient of loss w.r.t. the trainable parts of the model.
-    loss_and_sample_losses, grads = eqx.filter_value_and_grad(_masked_loss_and_sample_losses, has_aux=True)(trainable)
-    loss_value, sample_losses = loss_and_sample_losses
+    loss_and_sample_values, grads = eqx.filter_value_and_grad(_masked_loss_and_sample_values, has_aux=True)(trainable)
+    loss_value, sample_values = loss_and_sample_values
+    sample_losses = sample_values[0]
+    step_outputs = sample_values[1] if return_outputs else None
     grad_norm = optax.tree.norm(grads)
 
     # Line-search optimizers such as lbfgs need a scalar value_fn.
@@ -162,7 +169,7 @@ def train_step(
 
     # Combine the trainable and static parts of the model to get back the whole model.
     new_model = eqx.combine(trainable, static)
-    return new_model, opt_state, loss_value, sample_losses, averaged_trainable, grad_norm, clip_scale
+    return new_model, opt_state, loss_value, sample_losses, averaged_trainable, grad_norm, clip_scale, step_outputs
 
 
 def _retry_step_without_nonfinite_samples(
@@ -244,7 +251,7 @@ def _retry_step_without_nonfinite_samples(
         train_state.averaged_trainable,
         average_step_size,
     )
-    model, opt_state, loss_value, _, averaged_trainable, grad_norm, clip_scale = jax.block_until_ready(step_outputs)
+    model, opt_state, loss_value, _, averaged_trainable, grad_norm, clip_scale, _ = jax.block_until_ready(step_outputs)
     if step_nonfinite_check(model, partition_fn, opt_state, loss_value):
         if verbose:
             loguru.logger.warning(
@@ -267,6 +274,14 @@ def _average_step_size(n_applied_steps: int, average_horizon_steps: int) -> Arra
     return jnp.asarray(step_size)
 
 
+def _raise_on_nonfinite_batch(inputs: PyTree[Array], targets: PyTree[Array]) -> None:
+    """Raise when the inputs or the targets of a training batch hold a NaN or Inf"""
+    if any_nonfinite(inputs):
+        raise RuntimeError("NaN or Inf values found in inputs. Training cannot continue.")
+    if any_nonfinite(targets):
+        raise RuntimeError("NaN or Inf values found in targets, this will cause further NaNs on backpropagation. Training cannot continue.")
+
+
 def train_epoch(
     train_state: TrainState,
     partition_fn: PartitionFn,
@@ -281,6 +296,8 @@ def train_epoch(
     the median and the largest gradient global norm before any clipping.
     Under clip_by_running_norm they hold the fraction of applied steps it clipped as well.
     average_horizon_steps is given exactly when train_state averages its weights (see _average_step_size).
+    The step_output_recorder of train_dl, when it has one, is called after every step, applied or not,
+    with the batch and the outputs of the model the step started from.
     """
     if (average_horizon_steps is None) != (train_state.averaged_trainable is None):
         raise ValueError("average_horizon_steps must be given exactly when the train state averages its weights")
@@ -293,15 +310,12 @@ def train_epoch(
     grad_norms: list[float] = []
     clip_scales: list[float] = []
     bad_sample_ids: set = set()
+    step_output_recorder = train_dl.step_output_recorder
+    return_outputs = step_output_recorder is not None
     for batch in train_dl:
         tstart_prep = time.time()
         inputs, targets = batch.get_inputs_and_targets()
-        if any_nonfinite(inputs):
-            raise RuntimeError("NaN or Inf values found in inputs. Training cannot continue.")
-        if any_nonfinite(targets):
-            raise RuntimeError(
-                "NaN or Inf values found in targets, this will cause further NaNs on backpropagation. Training cannot continue."
-            )
+        _raise_on_nonfinite_batch(inputs, targets)
         # Padded rows repeat the last real sample, mask them so they add no extra weight.
         n_batch = len(batch)
         mask_valid = np.arange(n_batch) < n_batch - batch.n_padded
@@ -325,8 +339,12 @@ def train_epoch(
             sample_mask_valid,
             train_state.averaged_trainable,
             average_step_size,
+            return_outputs,
         )
-        model, opt_state, loss_value, sample_losses, averaged_trainable, grad_norm, clip_scale = jax.block_until_ready(step_outputs)
+        step_values = jax.block_until_ready(step_outputs)
+        model, opt_state, loss_value, sample_losses, averaged_trainable, grad_norm, clip_scale, batch_outputs = step_values
+        if step_output_recorder is not None:
+            step_output_recorder(batch, batch_outputs)
 
         if step_nonfinite_check(model, partition_fn, opt_state, loss_value):
             # Retry without the non-finite samples so the rest of the batch still trains,
@@ -594,8 +612,9 @@ class Trainer:
             tstart_epoch = time.time()
             # Logs and checkpoints number epochs from 1, matching train/epoch once the epoch completes.
             n_epoch = epoch_idx + 1
-            # Keyed by the epoch, so a resumed run draws the batches an uninterrupted one would
-            train_dl.set_epoch(epoch_idx)
+            # Keyed by the epoch, so a resumed run draws the batches an uninterrupted one would.
+            # The loader also gets the live model of the pass start, for a loader whose samples depend on it
+            train_dl.set_epoch(epoch_idx, self.train_state.model)
 
             try:
                 new_train_state, train_metrics = train_epoch(

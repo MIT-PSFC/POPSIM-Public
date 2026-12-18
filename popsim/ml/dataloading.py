@@ -11,7 +11,7 @@ from jaxtyping import Array
 from loguru import logger
 
 from popsim.array_utils import contiguous_true_end_of_axis_mask
-from popsim.ml._types import TrainingMetadata
+from popsim.ml._types import TrainableModel, TrainingMetadata
 from popsim.ml.envs import ModuleEvalEnvInput
 from popsim.ml.preprocess_utils import expand_time_dim, shift_time_to_not_nan, trim_time_to_not_nan
 from popsim.ml.utils import pad_time_with_epsilon_xr
@@ -175,6 +175,14 @@ class XarrayPreppedDataset:
 
 
 class DataLoader:
+    # Called by a trainer after every training step of a pass as step_output_recorder(batch, outputs).
+    # batch is the batch of the step.
+    # outputs are those of the model the step started from on every sample of the batch, the sample dim leading.
+    # It is called whether the step was applied, retried, or skipped.
+    # The outputs of a diverged sample are not finite.
+    # None for a loader that reads no outputs, whose training steps then return none
+    step_output_recorder: typing.Callable[["XarrayPreppedDataset", typing.Any], None] | None = None
+
     def __init__(
         self,
         dataset: XarrayPreppedDataset,
@@ -219,11 +227,13 @@ class DataLoader:
             return complete_batches
         return complete_batches + bool(remainder)
 
-    def set_epoch(self, epoch: int):
+    def set_epoch(self, epoch: int, model: TrainableModel | None = None):
         """Draw the next pass as pass number epoch (from 0), whatever passes ran before.
 
-        A trainer resumed after epoch completed epochs calls it,
+        A trainer calls it before every pass with the model it trains, as that pass starts.
+        A trainer resumed after epoch completed epochs calls it too,
         so the resumed run trains on the batches an uninterrupted run would.
+        The pass of this loader does not depend on model, a subclass whose samples depend on the model of the pass start reads it.
         """
         self.epoch = epoch
 

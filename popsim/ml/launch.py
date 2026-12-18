@@ -16,19 +16,20 @@ warnings.filterwarnings("ignore", message=".*could not be identified as a tempor
 
 from popsim.ml import DataLoader, Trainer
 from popsim.ml.grad_clipping import clip_by_running_norm
-from popsim.ml.loggers import NullLogger, WandbLogger
+from popsim.ml.loggers import LoggerBase, NullLogger, WandbLogger
 from popsim.ml.train_config import TrainConfig, load_dict, restore_config_types
 from popsim.ml.train_run_builder import TrainRunBuilder
 
 
 def launch_train(
-    config: str | os.PathLike[str] | dict | TrainConfig, use_wandb: bool = False
+    config: str | os.PathLike[str] | dict | TrainConfig, use_wandb: bool = False, logger: LoggerBase | None = None
 ) -> tuple[Trainer, DataLoader, DataLoader, DataLoader, dict]:
     """Launch a training run from a configuration dictionary.
 
     Args:
         config (str | os.PathLike[str] | dict): Path to a yaml file or a python module path pointing to a config dict (e.g. `popsim.modules fun_module.TRAIN_CONFIG)
         use_wandb (bool, optional): Whether to use Weights & Biases for logging. Defaults to False.
+        logger (LoggerBase | None, optional): Logger of a run that does not use Weights & Biases. Defaults to None (nothing is logged).
 
     Returns:
         tuple[Trainer, DataLoader, DataLoader, DataLoader, dict]: Objects relevant to the training run.
@@ -38,7 +39,7 @@ def launch_train(
     else:
         training_config = TrainConfig.load(config)
 
-    return _run_train(training_config, use_wandb=use_wandb)
+    return _run_train(training_config, use_wandb=use_wandb, logger=logger)
 
 
 def launch_sweep(
@@ -206,8 +207,11 @@ def _run_train(
     training_config: TrainConfig,
     use_wandb: bool = False,
     run_should_stop: Callable[[str], bool] | None = None,
+    logger: LoggerBase | None = None,
 ) -> tuple[Trainer, DataLoader, DataLoader, DataLoader, dict]:
     if use_wandb:
+        if logger is not None:
+            raise ValueError("A run logged to Weights & Biases takes no other logger")
         import wandb
 
         # A requeued sweep trial comes back under its run id, resume="allow" continues that run
@@ -221,7 +225,7 @@ def _run_train(
         config_wandb = dict(run.config)
         config_restored = restore_config_types(config_given, config_wandb)
         training_config = TrainConfig(**config_restored)
-    else:
+    elif logger is None:
         logger = NullLogger()
 
     trainer, train_dl, val_dl, test_dl = build_train_run(training_config)
