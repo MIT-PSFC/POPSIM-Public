@@ -16,6 +16,9 @@ from popsim.ml.envs import ModuleEvalEnvInput
 from popsim.ml.preprocess_utils import expand_time_dim, shift_time_to_not_nan, trim_time_to_not_nan
 from popsim.ml.utils import pad_time_with_epsilon_xr
 
+if typing.TYPE_CHECKING:
+    from popsim.ml.sample_starts import SampleStarts
+
 DEFAULT_SAMPLE_DIM = "sample"
 DEFAULT_HISTORY_DIM = "history"
 HISTORY_VAR_SUFFIX = "_history"
@@ -175,14 +178,6 @@ class XarrayPreppedDataset:
 
 
 class DataLoader:
-    # Called by a trainer after every training step of a pass as step_output_recorder(batch, outputs).
-    # batch is the batch of the step.
-    # outputs are those of the model the step started from on every sample of the batch, the sample dim leading.
-    # It is called whether the step was applied, retried, or skipped.
-    # The outputs of a diverged sample are not finite.
-    # None for a loader that reads no outputs, whose training steps then return none
-    step_output_recorder: typing.Callable[["XarrayPreppedDataset", typing.Any], None] | None = None
-
     def __init__(
         self,
         dataset: XarrayPreppedDataset,
@@ -193,6 +188,7 @@ class DataLoader:
         key: jax.random.PRNGKey = jax.random.key(0),  # noqa: B008
         generate_prng: bool = False,
         fill_last: bool = False,
+        sample_starts: "SampleStarts | None" = None,
         **kwargs,
     ):
         # The base key never changes, each pass draws from its epoch number folded into it.
@@ -207,6 +203,10 @@ class DataLoader:
         self.pad_last = pad_last
         self.fill_last = fill_last
         self.generate_prng = generate_prng
+        # Rewrites the initial state of every sample of a pass (popsim.ml.sample_starts), None for the measured starts
+        self.sample_starts = sample_starts
+        if sample_starts is not None and sample_starts.dataset is not dataset:
+            raise ValueError("sample_starts must be built on the dataset of the loader")
 
         if self.generate_prng and not shuffle:
             raise ValueError("generate_prng must be False if shuffle is False")
@@ -233,12 +233,15 @@ class DataLoader:
         A trainer calls it before every pass with the model it trains, as that pass starts.
         A trainer resumed after epoch completed epochs calls it too,
         so the resumed run trains on the batches an uninterrupted run would.
-        The pass of this loader does not depend on model, a subclass whose samples depend on the model of the pass start reads it.
+        The batches do not depend on model, the sample_starts of the loader prepare the initial states of the pass with it.
         """
         self.epoch = epoch
+        if self.sample_starts is not None:
+            self.sample_starts.start_epoch(epoch, model)
 
     def __iter__(self):
-        epoch_key = jax.random.fold_in(self.key, self.epoch)
+        epoch = self.epoch
+        epoch_key = jax.random.fold_in(self.key, epoch)
         self.epoch += 1
         key_prng, key_permutation, key_fill = jax.random.split(epoch_key, 3)
 
@@ -247,6 +250,8 @@ class DataLoader:
             # In x32 mode Jax defaults to int32, so we use that here. This is plenty of seeds and keys in either mode.
             seed = jax.random.randint(key_prng, (), minval=0, maxval=jnp.iinfo(jnp.int32).max, dtype=jnp.int32).item()
             self.dataset.update_prng_seed(seed)
+
+        sample_starts = self.sample_starts
 
         def EpochIterator(data, batch_size: int, indices: typing.Sequence[int], pad_last: bool):
             # Padding only helps when full batches exist.
@@ -259,7 +264,10 @@ class DataLoader:
                     # Repeat the last real sample so the final batch needs no extra XLA compilation.
                     # Training masks the duplicates via n_padded, evaluation trims them.
                     idx = np.concatenate([idx, np.repeat(idx[-1], n_padded)])
-                yield data.select_samples(idx, n_padded=n_padded)
+                batch = data.select_samples(idx, n_padded=n_padded)
+                if sample_starts is not None:
+                    batch = sample_starts.restarted_batch(batch, idx, epoch)
+                yield batch
 
         # shuffle (permutation) indices every epoch
         indices = jax.random.permutation(key_permutation, self.indices).__array__() if self.shuffle else self.indices
@@ -294,6 +302,8 @@ class DataLoader:
         Returns:
             DataLoader: A new DataLoader instance with the limited dataset.
         """
+        if self.sample_starts is not None:
+            raise ValueError("The sample_starts of a loader are built on its dataset, build them on the limited dataset instead.")
 
         if coord in self.ds.coords or coord in self.ds.dims:
             # Check if coord is a level in any MultiIndex

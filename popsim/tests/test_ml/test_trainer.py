@@ -516,41 +516,6 @@ def test_train_dataloader_gets_live_model_at_every_pass_start(tmpdir):
     assert float(trainer.train_state.model.w) > pass_weights[2]
 
 
-def test_step_output_recorder_gets_outputs_of_model_each_step_started_from():
-    """A loader with a step_output_recorder gets every batch with the outputs of the model its step started from.
-
-    The model is y = w x, so the outputs over the inputs of a batch are the weight the step started from:
-    the initial weight for the first batch, and the weight one SGD step on the first batch gives for the second.
-    """
-    x = np.linspace(0.1, 1.0, 8)
-    dl = _xy_dataloader(x, 2.0 * x, batch_size=4)
-    recorded_weights = []
-
-    def record_weights(batch, outputs):
-        batch_x = np.asarray(batch.ds["x"].data)
-        batch_y = np.asarray(outputs["y"])
-        batch_weights = batch_y.reshape(-1) / batch_x.reshape(-1)
-        recorded_weights.append(batch_weights)
-
-    dl.step_output_recorder = record_weights
-    learning_rate = 0.5
-    optimizer = optax.sgd(learning_rate)
-    partition_fn = make_partition_by_members(lambda m: m)
-    train_state = TrainState.create_new(_LinearModel(w=jnp.array(0.0)), partition_fn, optimizer)
-
-    train_epoch(train_state, partition_fn, _squared_error, optimizer, dl)
-
-    weight_first = 0.0
-    x_first = x[:4]
-    # d/dw of (w x - 2 x)^2 for each sample of the first batch, the loss is their mean
-    sample_gradients_first = 2.0 * (weight_first - 2.0) * x_first**2
-    gradient_first = np.mean(sample_gradients_first)
-    weight_second = weight_first - learning_rate * gradient_first
-    assert len(recorded_weights) == 2
-    np.testing.assert_allclose(recorded_weights[0], weight_first, atol=1e-12)
-    np.testing.assert_allclose(recorded_weights[1], weight_second, rtol=1e-6)
-
-
 def test_averaged_trainable_running_mean_then_ema():
     """The weight average is the exact running mean of the init and every iterate up to the horizon, then an EMA over it.
 
